@@ -6,12 +6,19 @@ TT Tampermonkey scripts
 | 脚本 | 用途 | 安装 |
 | --- | --- | --- |
 | 合流看板 | 在 TTP WMS 页面里看普通拣选单走到哪一步：已创建、待拣选、已分配、拣选中、已拣选、合流中、合流完成、待播种、播种中 | [点这里安装](https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-merge-board.user.js) |
+| 一周积压明细 | 列出过去一周还没出库的出库单挂在哪些拣选单上、各应出库日期积压多少单，标出正在播种的拣选单；再勾选拣选单查任务进度和合流库位 | [点这里安装](https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-backlog.user.js) |
+| 拣选容器标签打印 | 扫拣选容器号，打一张 4×6 标签：人播 / 机播、拣选单号、拣选完成日期；还在等合流的印「待合流」和合流库位 | [点这里安装](https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-pick-label.user.js) |
 
 ## 怎么装
 
 1. 浏览器先装好 [Tampermonkey](https://www.tampermonkey.net/)（油猴）。
-2. 点上表里的「点这里安装」，在弹出的页面点「安装」。
-3. 打开或刷新 WMS 页面，右侧边缘会多出一条橙色窄边「合流看板」，鼠标移上去点开。
+2. 点上表里的「点这里安装」，在弹出的页面点「安装」。要哪个装哪个，互不影响。
+3. 打开或刷新 WMS 页面，右侧边缘会多出写着脚本名字的窄边（合流看板、积压明细、标签打印），鼠标移上去点开。
+
+标签打印另外要做的：
+
+- 把标签打印机设成 Windows 默认打印机，纸张设成 4×6 英寸、纵向。
+- 平常启动的 Chrome 每打一张会弹一次打印对话框。想不弹：先关掉所有 Chrome 窗口，再用带 `--kiosk-printing` 参数的方式启动 Chrome（这种方式下所有打印都不再弹对话框，直接出纸）。
 
 ## 怎么更新
 
@@ -21,4 +28,4 @@ TT Tampermonkey scripts
 ## 说明
 
 - 脚本只读数据，不改 WMS 里的任何单据。
-- 脚本用的是你自己在 WMS 里的登录，不保存账号密码。为了查自动播种的状态，会把 RCS 的登录信息存在你自己浏览器的油猴里，只发回 RCS，不发到别处。
+- 脚本用的是你自己在 WMS 里的登录，不保存账号密码。合流看板和积压明细为了查自动播种的状态，会把 RCS 的登录信息存在你自己浏览器的油猴里，只发回 RCS，不发到别处。
