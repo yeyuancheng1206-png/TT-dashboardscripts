@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTP WMS 合流看板
 // @namespace    yqn.ttp.mergeboard
-// @version      0.3.0
+// @version      0.3.3
 // @description  在 TikTok WMS 页面内看还没取消、还没进复核的普通拣选单现在走到哪一步：已创建、待拣选、已分配、拣选中、已拣选、合流中、合流完成、待播种、播种中；一张拣选单一张卡片，带拣选容器（拣选员、已拣 / 应拣件数、拣选用时）、合流库位和各应出库日期的出库单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-merge-board.user.js
@@ -76,11 +76,16 @@
       // 一个请求查几张拣选单。只能是 1：把两个单号用逗号拼起来查，真 WMS 返回 0 条（2026-12-03 实测），这个接口一次只认一个拣选单号
       batchPicks: 1,
       maxCalls: 150, // 一次刷新最多为它发多少个请求，没查完的下次刷新接着查
-      cacheMinutes: 30, // 查过的拣选单这么久之内不重查：名下的出库单和应出库时间不会变，只有取消会变
+      // 查到出库单的拣选单记住不再查（记在油猴存储里，刷新页面、隔天再开也不重查）：名下的出库单和应出库时间不会变，
+      // 只是之后新取消的出库单不会从数里扣掉——想更新某一张，点卡片上「应出库」那一行末尾的「重查」。
+      // 2026-12-07 之前是每 30 分钟重查一次，这个接口的自动请求太多，WMS 开始要求滑块验证（见下面的 verifyCodes）
+      //
       // 反查下来一张出库单都没有的拣选单（实测是拣完几十到几百天的老单）不在看板上显示。
       // 这些单记在油猴存储里，下次打开看板直接不显示，隔 emptyRecheckHours 小时才重查一次
       hideEmpty: true,
       emptyRecheckHours: 24,
+      // 刚建不到一天、还没开始拣的单反查为空，可能只是出库单还没挂上：隔这么久重查一次
+      freshEmptyRecheckMinutes: 60,
       // 「已取消」的出库单状态编码：600（2026-12-03 从 WMS 页面的字典里读到的）。
       // 除了这里列的，还会看出库单的 is_cancel 字段，和页面字典里名字带「取消」的状态
       cancelStatus: [600],
@@ -90,11 +95,14 @@
     // 查合流库位 / 应出库日期时 WMS 对某一张拣选单报错：记下来接着查别的。连着这么多张都报错就不再查（多半是接口本身有问题）
     failStreak: 3,
     errorRetryMinutes: 10, // 报过错的拣选单过这么久才重查，免得每次刷新都去撞同一个错
-    // 连着 failStreak 张都报错 = 接口本身不通。2026-12-05 真 WMS 上见过：反查出库单的接口对哪张拣选单都只回 {"code":10000}（50 毫秒就回），
-    // 当天 10:23 还正常、15:00 ~ 15:22 不通；用户在 WMS 里打开了一次「交易发货单」页面后，15:33 起同样的请求又正常了
-    // （每页 500 条、从别的页面发都行，和请求写法无关）。是打开页面让它恢复的，还是它自己恢复的，没能分清。
-    // 这一项暂停这么久不查，自动刷新也不查；想马上重试，把上面对应的勾去掉再勾上
+    // 连着 failStreak 张都报错 = 接口本身不通：这一项暂停这么久不查，自动刷新也不查；想马上重试，把上面对应的勾去掉再勾上
     pauseMinutes: 30,
+    // WMS 要求做滑块验证时，接口只回这个编码、没有文字（{"code":10000}，50 毫秒就回）。
+    // 2026-12-05、12-07 在真 WMS 上都遇到过：反查出库单的接口对哪张拣选单都只回它；这时打开「交易发货单」页面，
+    // 页面会弹出「请完成下列验证后继续」的拼图滑块，人拖完之后同样的请求又正常了（和请求写法无关）。
+    // 脚本是在后台发请求，弹不出滑块，也不该替人过验证：遇到它就立刻停查这一项、不自动重试，
+    // 等人在 WMS 页面上做完验证、把对应的勾去掉再勾上才接着查
+    verifyCodes: ['10000'],
     timeoutMs: 60000,
     autoMinutes: [0, 1, 3, 5], // 自动刷新可选的间隔，0 = 关
     bizType: 'FBT',
@@ -428,9 +436,17 @@
     return { cards, hiddenCards, counts, total: cards.length, nowSec, tz };
   }
 
-  // 卡片过不过筛选：状态（没选 = 全部）、播种方式、搜索（拣选单号 / 容器号 / 合流库位）
+  // 一张卡片上有哪些应出库日期（已取消的出库单不算）。一个都没有 = 还没查 / 没查到 / 出库单全取消了或没有应出库时间，归到「未查到」
+  const DUE_NONE = 'none';
+  function dueKeys(c) {
+    const days = c.due && c.due.days ? c.due.days.map((x) => x.day) : [];
+    return days.length ? days : [DUE_NONE];
+  }
+
+  // 卡片过不过筛选：状态（没选 = 全部）、应出库日期（没选 = 全部；选了几个就看包含其中任意一个的）、播种方式、搜索（拣选单号 / 容器号 / 合流库位）
   function cardVisible(c, f) {
     if (f.status && f.status.size && !f.status.has(c.status)) return false;
+    if (f.due && f.due.size && !dueKeys(c).some((k) => f.due.has(k))) return false;
     if (f.sow && f.sow !== 'all' && c.sowMode !== f.sow) return false;
     const q = String(f.q || '').trim().toLowerCase();
     if (!q) return true;
@@ -668,6 +684,8 @@
           try { logId = logId || xhr.getResponseHeader('x-tt-logid') || ''; } catch (e) { /* 读不到响应头就算了 */ }
           const err = fail('API', (text ? text + '（编码 ' + json.code + '）' : '编码 ' + json.code + '，WMS 没给文字说明') + (logId ? '，日志号 ' + logId : ''));
           err.apiCode = String(json.code);
+          // 只有编码、没有文字，编码又在 verifyCodes 里：WMS 在要求做滑块验证
+          err.verify = !text && CONFIG.verifyCodes.indexOf(String(json.code)) >= 0;
           err.path = String(path).split('/').pop();
           err.raw = String(xhr.responseText || '').slice(0, 800);
           return reject(err);
@@ -768,7 +786,8 @@
     try {
       pt = Object.assign(await collectTasks(fetchTasks, pickNos, win, onProgress, CONFIG.task.pickTypes, '拣选任务'), { ok: true, reason: '' });
     } catch (err) {
-      if (err && (err.code === 'CANCELLED' || err.code === 'TOO_MANY')) throw err;
+      // WMS 要求滑块验证时整次刷新停下（和拣选单、任务列表被要求验证时一样），不当成「拣选任务没查到」带过去
+      if (err && (err.code === 'CANCELLED' || err.code === 'TOO_MANY' || err.verify)) throw err;
       pt = { tasks: [], missing: 0, ok: false, reason: errorText(err) };
     }
     // 没有自动播种的拣选单时不用问 RCS
@@ -834,6 +853,11 @@
     '.chip:hover { border-color: var(--c, #4e5969); }',
     '.chip.on { border-color: var(--c, #1d2129); background: var(--bg, #e5e6eb); box-shadow: inset 0 0 0 1px var(--c, #1d2129); }',
     '.chip.zero { opacity: 0.5; }',
+    '.chip.dc { padding: 4px 12px; }',
+    '.chip .u { font-size: 12px; opacity: 0.75; }',
+    '.chip.late { --c: #c9190c; --bg: #fff1f0; border-color: #f3b0a9; color: #c9190c; }',
+    '.chip.today { --c: #1d2129; border-color: #4e5969; }',
+    '.bar .vsep { width: 1px; height: 18px; background: #d5d9df; }',
     '.sec { display: flex; flex-direction: column; gap: 10px; }',
     '.sh { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; padding-top: 4px; }',
     '.sh .cnt { font-variant-numeric: tabular-nums; }',
@@ -862,6 +886,8 @@
     '.dd.late { background: #fff1f0; border-color: #f3b0a9; color: #c9190c; }',
     '.dd.today { border-color: #4e5969; }',
     '.muted { color: #86909c; }',
+    '.relook { margin-left: auto; color: #86909c; font-size: 11px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }',
+    '.relook:hover { color: #1d2129; }',
     '.prog { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: #4e5969; }',
     '.prog b { color: #1d2129; font-variant-numeric: tabular-nums; }',
     // 拣选容器一行一个，五列对齐：容器号 / 拣选员 / 已拣 ÷ 应拣件数 / 拣选用时 / 容器在哪一步。拣选员那一列吃剩下的宽度，放不下就省略
@@ -926,11 +952,14 @@
     run: null, data: null, board: null, rb: new Map(), due: new Map(),
     // 查合流库位 / 应出库日期时报过错的拣选单：拣选单号 → { at, text }
     rbErr: new Map(), dueErr: new Map(), lastError: null,
-    // 接口连着报错后暂停查询：{ until, text }
+    // 接口连着报错后暂停查询：{ until, text }；WMS 要求滑块验证时是 { until: Infinity, text, verify: true }，一直停到人重新勾选
     rbPause: null, duePause: null,
-    filter: { status: new Set(), sow: 'all', q: '' },
+    // due：选中的应出库日期（'2026-12-05' 这样的日期，或 DUE_NONE = 未查到），空 = 全部
+    filter: { status: new Set(), due: new Set(), sow: 'all', q: '' },
     prefs: { auto: 0, showRb: true, showDue: true },
     autoTimer: null, nextAuto: 0,
+    // 拣选单 / 任务列表本身被要求滑块验证时，自动刷新先停下，等人手动点一次「刷新」
+    autoHold: false,
   };
   state.prefs = loadPrefs();
 
@@ -957,6 +986,36 @@
     try { if (gm.set) gm.set(EMPTY_KEY, raw); else localStorage.setItem(EMPTY_KEY, raw); } catch (e) { /* 存不了就算了，只是下次要重查 */ }
   }
   loadEmptyPicks();
+
+  // 查到出库单的拣选单，各应出库日期的张数也记在油猴存储里：一张拣选单只查一次，刷新页面、隔天再开都不重查。
+  // 已经不在看板上的拣选单每次刷新都会从 state.due 里清掉，所以这份记录不会越存越多
+  const DUE_KEY = 'ttpMergeBoardDue';
+  function loadDueStore() {
+    let saved = {};
+    try { saved = JSON.parse((gm.get ? gm.get(DUE_KEY, '') : localStorage.getItem(DUE_KEY)) || '{}') || {}; } catch (e) { /* 读不到就当没记过 */ }
+    Object.keys(saved).forEach((no) => {
+      const d = saved[no] || {};
+      if (!num(d.at) || !(num(d.rows) > 0) || !Array.isArray(d.days)) return;
+      state.due.set(no, {
+        days: d.days.filter((x) => x && x.day).map((x) => ({ day: String(x.day), n: num(x.n) })),
+        total: num(d.total), cancelled: num(d.cancelled), noDate: num(d.noDate), rows: num(d.rows), at: num(d.at),
+      });
+    });
+  }
+  function saveDueStore() {
+    const out = {};
+    state.due.forEach((d, no) => { if (d.rows > 0) out[no] = d; });
+    const raw = JSON.stringify(out);
+    try { if (gm.set) gm.set(DUE_KEY, raw); else localStorage.setItem(DUE_KEY, raw); } catch (e) { /* 存不了就算了，只是下次要重查 */ }
+  }
+  loadDueStore();
+
+  // WMS 要求滑块验证时写给人看的话。page：去 WMS 的哪个页面做验证；box：做完后要重新勾的是哪个勾
+  function verifyText(what, detail, page, box) {
+    return what + '没查：WMS 要求做滑块验证（' + detail + '）。脚本已经停查这一项，不会自动重试。请在 WMS 里打开' + page +
+      '，手动拖完弹出的滑块、等页面正常出数据，再回看板把上面「' + box + '」的勾去掉再勾上，然后点刷新';
+  }
+  const VERIFY_PAGE = { due: '「交易发货单」页面', rb: '任务明细页面（任务列表里点开任意一条任务）' };
 
   const tab = el('div', 'tab', '合流看板');
   tab.title = '已创建 ~ 已拣选的普通拣选单：拣选、合流和播种走到哪一步';
@@ -1003,13 +1062,17 @@
   dueBox.type = 'checkbox';
   dueBox.checked = state.prefs.showDue;
   dueLab.append(dueBox, document.createTextNode('查应出库日期'));
-  dueLab.title = '勾上后每次刷新会反查每张拣选单名下的出库单（已取消的不数），按应出库日期数张数：一张拣选单 1～2 个请求，查过的 ' +
-    CONFIG.due.cacheMinutes + ' 分钟内不重查';
+  dueLab.title = '勾上后会反查每张拣选单名下的出库单（已取消的不数），按应出库日期数张数：一张拣选单 1～2 个请求，查到后记住不再查；' +
+    '想更新某一张，点卡片上「应出库」那一行末尾的「重查」';
   const shown = el('span', 'hint sp');
-  bar.append(chips, sowSel, qInput, rbLab, dueLab, shown);
+  bar.append(chips, sowSel, qInput, shown);
+  // 第二行：两个「查不查」的勾，后面是按应出库日期筛选的标签
+  const bar2 = el('div', 'bar');
+  const dueChips = el('div', 'bar');
+  bar2.append(rbLab, dueLab, el('span', 'vsep'), dueChips);
   const content = el('div', '');
   content.style.cssText = 'display:flex;flex-direction:column;gap:18px;';
-  bd.append(st, bar, content);
+  bd.append(st, bar, bar2, content);
   ov.append(hd, bd);
   root.append(tab, ov);
 
@@ -1041,9 +1104,10 @@
     row.append(el('span', 'lab', '应出库'));
     const d = c.due;
     if (!d) {
-      const e = state.dueErr.get(c.pickNo) || (state.prefs.showDue && state.duePause && Date.now() < state.duePause.until ? state.duePause : null);
-      const x = el('span', 'muted', e ? '没查到（WMS 报错）' : (state.prefs.showDue ? '待查' : '没查（上面勾「查应出库日期」）'));
-      if (e) x.title = 'WMS 返回错误：' + e.text;
+      const p = state.prefs.showDue && state.duePause && Date.now() < state.duePause.until ? state.duePause : null;
+      const e = (p && p.verify ? p : null) || state.dueErr.get(c.pickNo) || p;
+      const x = el('span', 'muted', e ? (e.verify ? '没查（WMS 要求滑块验证）' : '没查到（WMS 报错）') : (state.prefs.showDue ? '待查' : '没查（上面勾「查应出库日期」）'));
+      if (e) x.title = e.verify ? verifyText('应出库日期', e.text, VERIFY_PAGE.due, '查应出库日期') : 'WMS 返回错误：' + e.text;
       row.append(x);
       return row;
     }
@@ -1058,6 +1122,12 @@
     // 很久以前的老拣选单，按单号反查不到出库单（实测 4 张 1 年内的老单都返回 0 条），不能说成「没有出库单」
     if (!d.total && !d.cancelled) row.append(el('span', 'muted', c.orders ? '没查到出库单（拣选单上写着 ' + c.orders + ' 单）' : '没有出库单'));
     if (d.cancelled) row.append(el('span', 'muted', '另有已取消 ' + d.cancelled + ' 单不计'));
+    // 出库单只查一次，之后新取消的不会自己扣掉：点这里只重查这一张
+    const again = el('span', 'relook', '重查');
+    again.title = '这张拣选单的出库单是 ' + fmtTime(Math.floor(d.at / 1000), state.data ? state.data.tz : '') + ' 查的，查到后不再自动重查。' +
+      '点一下只重查这一张（1～2 个 WMS 请求），之后新取消的出库单会从数里扣掉';
+    again.addEventListener('click', (ev) => { ev.stopPropagation(); recheckDue(c.pickNo); });
+    row.append(again);
     return row;
   }
 
@@ -1170,9 +1240,55 @@
     });
   }
 
+  // 第二行的应出库日期标签：全部 / 未查到 / 查到的每个日期。数字是出库单数（不是拣选单张数，已取消的不计），可以多选
+  function renderDueChips() {
+    const b = state.board;
+    dueChips.textContent = '';
+    if (!b) return;
+    const f = state.filter.due;
+    const days = new Map(); // 日期 → { picks: 几张拣选单, orders: 共多少张出库单 }
+    let none = 0; // 卡片上没有任何应出库日期的拣选单张数
+    let noneOrders = 0; // 这些拣选单的出库单数：还没查的按拣选单上写的单数算，查过的按「没有应出库时间」的单数算
+    b.cards.forEach((c) => {
+      const list = c.due && c.due.days ? c.due.days : [];
+      if (!list.length) { none++; noneOrders += c.due ? num(c.due.noDate) : num(c.orders); return; }
+      list.forEach((x) => { const v = days.get(x.day) || { picks: 0, orders: 0 }; v.picks++; v.orders += x.n; days.set(x.day, v); });
+    });
+    let allOrders = noneOrders;
+    days.forEach((v) => { allOrders += v.orders; });
+    const numEl = (n) => { const s = el('span', 'n', String(n)); const u = el('span', 'u', ' 单'); const w = el('span', ''); w.append(s, u); return w; };
+    // 选中的日期刷新后已经没有拣选单了：去掉，免得卡在一个点不到的筛选上
+    Array.from(f).forEach((k) => { if (k !== DUE_NONE && !days.has(k)) f.delete(k); });
+    const toggle = (k) => { if (f.has(k)) f.delete(k); else f.add(k); render(); };
+    const today = dayKey(b.nowSec, b.tz);
+    dueChips.append(el('span', 'hint', '应出库日期'));
+    const all = el('span', 'chip dc' + (f.size ? '' : ' on'), '全部 ');
+    all.append(numEl(allOrders));
+    all.title = '不按应出库日期筛选。看板上 ' + b.total + ' 张拣选单，共 ' + allOrders + ' 张出库单（= 后面各标签的数加起来；已取消的不计）';
+    all.addEventListener('click', () => { f.clear(); render(); });
+    dueChips.append(all);
+    const miss = el('span', 'chip dc' + (f.has(DUE_NONE) ? ' on' : '') + (none ? '' : ' zero'), '未查到 ');
+    miss.append(numEl(noneOrders));
+    miss.title = '卡片上没有应出库日期的拣选单 ' + none + ' 张（还没查、没查到，或者出库单全取消了 / 没有应出库时间），共 ' + noneOrders +
+      ' 张出库单：还没查的按拣选单上写的单数算。点一下只看这些拣选单，可以多选';
+    miss.addEventListener('click', () => toggle(DUE_NONE));
+    dueChips.append(miss);
+    Array.from(days.keys()).sort().forEach((day) => {
+      const v = days.get(day);
+      const late = day < today;
+      const chip = el('span', 'chip dc' + (late ? ' late' : (day === today ? ' today' : '')) + (f.has(day) ? ' on' : ''), day.slice(5) + ' ');
+      chip.append(numEl(v.orders));
+      chip.title = day + (late ? '（已经过了应出库日期）' : (day === today ? '（今天）' : '')) + ' 应出库：' + v.orders + ' 张出库单（已取消的不计），在 ' + v.picks +
+        ' 张拣选单里。点一下只看包含这一天的拣选单，可以多选';
+      chip.addEventListener('click', () => toggle(day));
+      dueChips.append(chip);
+    });
+  }
+
   function render() {
     const b = state.board;
     renderChips();
+    renderDueChips();
     content.textContent = '';
     const d = state.data;
     whEl.textContent = (d && d.warehouse) || stored('WAREHOUSE_NAME');
@@ -1207,6 +1323,10 @@
     const code = err && err.code;
     if (code === 'NO_WAREHOUSE') return '没有读到当前仓库，请先在 WMS 里选好仓库再点「刷新」。';
     if (code === 'HTTP' || code === 'PARSE') return '请求失败（' + code + ' ' + (err.detail || '') + '），登录可能已失效，请重新登录 WMS 后刷新页面。';
+    if (code === 'API' && err.verify) {
+      return 'WMS 要求做滑块验证（' + err.detail + '），脚本不会自动重试，自动刷新也先停了。' +
+        '请在 WMS 里手动打开用到这一步的页面（比如「拣选单」列表），拖完弹出的滑块、等页面正常出数据，再回来点「刷新」。';
+    }
     if (code === 'API') return 'WMS 返回错误：' + err.detail;
     if (code === 'NETWORK' || code === 'TIMEOUT') return '网络不通或请求超时，请稍后再试。';
     if (code === 'TOO_MANY') return '请求数超过上限 ' + err.detail + ' 次，已停止。可以调大脚本顶部的 maxCalls。';
@@ -1222,8 +1342,8 @@
   function scheduleAuto() {
     if (state.autoTimer) { clearTimeout(state.autoTimer); state.autoTimer = null; }
     state.nextAuto = 0;
-    // 看板关着的时候不自动刷新，不白占 WMS 的请求
-    if (!state.prefs.auto || !ov.classList.contains('on')) return;
+    // 看板关着的时候不自动刷新，不白占 WMS 的请求；WMS 要求滑块验证时也不自动刷新，等人手动点「刷新」
+    if (!state.prefs.auto || !ov.classList.contains('on') || state.autoHold) return;
     const ms = state.prefs.auto * 60000;
     state.nextAuto = Date.now() + ms;
     state.autoTimer = setTimeout(() => { state.autoTimer = null; state.nextAuto = 0; start(); }, ms);
@@ -1250,6 +1370,8 @@
       const erredLately = (m, no) => { const e = m.get(no); return !!e && Date.now() - e.at < errTtl; };
       const paused = (key) => { const p = state[key]; if (p && Date.now() >= p.until) state[key] = null; return state[key]; };
       const pause = (key, text) => { state[key] = { until: Date.now() + CONFIG.pauseMinutes * 60000, text }; };
+      // WMS 要求滑块验证：一直停到人把对应的勾去掉再勾上，不按时间自动恢复
+      const pauseVerify = (key, text) => { state[key] = { until: Infinity, text, verify: true }; };
       // WMS 对某一张拣选单报错（接口有返回、只是返回的是错误）时记下来接着查别的；登录失效、断网这类照旧整个停下
       const noteFail = (m, list, err) => {
         if (!err || err.code !== 'API') throw err;
@@ -1279,6 +1401,7 @@
             noteFail(state.rbErr, [todo[i]], err);
             rbFail.picks.push(todo[i].pickNo);
             rbFail.text = err.detail;
+            if (err.verify) { rbFail.verify = true; rbFail.skipped = todo.length - i - 1; pauseVerify('rbPause', err.detail); rebuild(); render(); break; }
             if (++rbFail.streak >= CONFIG.failStreak) { rbFail.skipped = todo.length - i - 1; pause('rbPause', err.detail); rebuild(); render(); break; }
           }
           rebuild();
@@ -1293,14 +1416,19 @@
       let duePartial = 0;
       const dueFail = { picks: [], text: '', streak: 0, skipped: 0 };
       if (state.prefs.showDue && !paused('duePause')) {
-        const ttl = CONFIG.due.cacheMinutes * 60000;
+        const freshTtl = CONFIG.due.freshEmptyRecheckMinutes * 60000;
         const emptyTtl = CONFIG.due.emptyRecheckHours * 3600000;
         // 没有出库单的拣选单隔很久才重查一次。先查拣得早的：没有出库单的多半是老单，早点查到它们就早点从看板上消失
         // 已经开始拣的先查，还没开始拣的排后面（按创建时间，早建的先查）
         const when = (c) => (c.prePick ? c.created : (c.pickEnd || c.pickStart)) || Infinity;
         const want = state.board.cards.concat(state.board.hiddenCards)
           .filter((c) => !erredLately(state.dueErr, c.pickNo))
-          .filter((c) => { const d = state.due.get(c.pickNo); return !d || Date.now() - d.at >= (d.rows === 0 && !freshPre(c) ? emptyTtl : ttl); })
+          .filter((c) => {
+            const d = state.due.get(c.pickNo);
+            if (!d) return true;
+            if (d.rows > 0) return false; // 查到过出库单的不再自动重查，要更新点卡片上的「重查」
+            return Date.now() - d.at >= (freshPre(c) ? freshTtl : emptyTtl);
+          })
           .sort((a, b) => (a.prePick ? 1 : 0) - (b.prePick ? 1 : 0) || (when(a) === when(b) ? 0 : when(a) - when(b)));
         const codes = cancelStatusCodes();
         const step = Math.max(1, CONFIG.due.batchPicks);
@@ -1317,6 +1445,7 @@
             dueCalls++;
             chunk.forEach((c) => dueFail.picks.push(c.pickNo));
             dueFail.text = err.detail;
+            if (err.verify) { dueFail.verify = true; dueFail.skipped = want.length - i - chunk.length; pauseVerify('duePause', err.detail); rebuild(); render(); break; }
             rebuild();
             render();
             if (++dueFail.streak >= CONFIG.failStreak) { dueFail.skipped = want.length - i - chunk.length; pause('duePause', err.detail); break; }
@@ -1334,6 +1463,7 @@
           render();
         }
         saveEmptyPicks();
+        saveDueStore();
       }
 
       const b = state.board;
@@ -1347,7 +1477,7 @@
       const notes = [];
       // 哪几张报了错、WMS 怎么说的、剩下的还查没查
       const failNote = (what, f) => {
-        if (!f.picks.length) return;
+        if (!f.picks.length || f.verify) return; // 要求滑块验证的在下面 pauseNote 里说
         const hidden = new Set(b.hiddenCards.map((c) => c.pickNo));
         const names = f.picks.slice(0, 3).map((no) => no + (hidden.has(no) ? '（没有出库单、没显示的老单）' : '')).join('、') + (f.picks.length > 3 ? ' 等' : '');
         notes.push('有 ' + f.picks.length + ' 张拣选单的' + what + '没查到，WMS 返回错误：' + f.text + '（' + names + '）' +
@@ -1355,16 +1485,20 @@
             '，其余的照常查了；' + CONFIG.errorRetryMinutes + ' 分钟后再刷新会重查'));
       };
       // 接口连着报错后这一项先停一阵：写明停到几点、怎么马上重试
-      const pauseNote = (what, key, box, tip) => {
+      const pauseNote = (what, key, box, page, f) => {
         const p = state[key];
         if (!p || !state.prefs[box === '查合流库位' ? 'showRb' : 'showDue']) return;
+        if (p.verify) {
+          notes.push(verifyText(what, p.text, page, box) + (f.skipped > 0 ? '（这次还有 ' + f.skipped + ' 张没查）' : '') + '；卡片其余内容不受影响');
+          return;
+        }
         notes.push(what + '这个接口现在不通（WMS 返回错误：' + p.text + '），先停查到 ' + fmtClock(Math.floor(p.until / 1000), data.tz).slice(0, 5) +
-          '，这期间刷新不再查它，卡片其余内容不受影响；想马上重试，把上面「' + box + '」的勾去掉再勾上，然后点刷新' + (tip || ''));
+          '，这期间刷新不再查它，卡片其余内容不受影响；想马上重试，把上面「' + box + '」的勾去掉再勾上，然后点刷新');
       };
       failNote('合流库位', rbFail);
-      pauseNote('合流库位', 'rbPause', '查合流库位');
+      pauseNote('合流库位', 'rbPause', '查合流库位', VERIFY_PAGE.rb, rbFail);
       failNote('应出库日期', dueFail);
-      pauseNote('应出库日期', 'duePause', '查应出库日期', '。12-05 遇到过同样的情况：在 WMS 里打开一次「交易发货单」页面之后就恢复了，可以先试这个');
+      pauseNote('应出库日期', 'duePause', '查应出库日期', VERIFY_PAGE.due, dueFail);
       if (dueLeft > 0) notes.push('还有 ' + dueLeft + ' 张拣选单的应出库日期没查（一次最多 ' + CONFIG.due.maxCalls + ' 个请求），下次刷新接着查');
       if (duePartial > 0) notes.push('有 ' + duePartial + ' 张拣选单的出库单没拉全，应出库日期的张数可能偏少');
       if (!data.rcs.ok) notes.push('RCS 没查到（' + data.rcs.reason + '），自动播种的拣选单看不出是不是正在播种');
@@ -1377,9 +1511,47 @@
     } catch (err) {
       const cancelled = err && err.code === 'CANCELLED';
       if (err && err.code === 'API') state.lastError = { at: Date.now(), step: run.step, path: err.path, code: err.apiCode, text: err.detail, raw: err.raw, picks: [] };
+      // 拣选单 / 任务列表本身被要求滑块验证：自动刷新先停，免得隔几分钟又去撞一次
+      if (err && err.verify) state.autoHold = true;
       setStatus(cancelled ? 'idle' : 'err', errorText(err) + (!cancelled && run.step ? '\n出错的那一步：' + run.step + '（已发 ' + run.calls + ' 个请求）' : '') +
         (loaded ? '\n卡片已经是这一次的结果，只是合流库位 / 应出库日期没查完，再点「刷新」会接着查。' : (state.board ? '\n下面仍是上一次的结果。' : '')));
     } finally {
+      saveDueStore(); // 中途出错也把已经查到的记下来，下次不用重查
+      state.run = null;
+      setRunning(false);
+      scheduleAuto();
+      if (state.board) render();
+    }
+  }
+
+  // 卡片上的「重查」：只重查这一张拣选单名下的出库单，不整个刷新
+  async function recheckDue(pickNo) {
+    if (state.run || !state.data) return; // 正在刷新时不插队
+    const run = { cancelled: false, calls: 0, step: '重查 ' + pickNo + ' 的应出库日期' };
+    state.run = run;
+    setRunning(true);
+    if (state.autoTimer) { clearTimeout(state.autoTimer); state.autoTimer = null; state.nextAuto = 0; }
+    setStatus('loading', '查询中：' + run.step + '…');
+    try {
+      const call = caller(run);
+      const res = await collectDue((body) => call(CONFIG.due.apiPath, body, { 'agw-js-conv': 'str' }), [pickNo]);
+      state.due.set(pickNo, Object.assign(dueSummary(res.by.get(pickNo) || [], state.data.tz, cancelStatusCodes()), { at: Date.now() }));
+      state.dueErr.delete(pickNo);
+      // 这个接口能查了：之前因为滑块验证 / 连着报错停下的，顺便解除
+      state.duePause = null;
+      saveEmptyPicks();
+      rebuild();
+      setStatus('ok', '已重查 ' + pickNo + ' 的应出库日期（发了 ' + run.calls + ' 个 WMS 请求）' + (res.complete ? '' : '，出库单没拉全，张数可能偏少') + '。');
+    } catch (err) {
+      const cancelled = err && err.code === 'CANCELLED';
+      if (err && err.code === 'API') {
+        state.lastError = { at: Date.now(), step: run.step, path: err.path, code: err.apiCode, text: err.detail, raw: err.raw, picks: [pickNo] };
+        if (err.verify) state.duePause = { until: Infinity, text: err.detail, verify: true };
+      }
+      setStatus(cancelled ? 'idle' : 'err', err && err.verify ? verifyText('应出库日期', err.detail, VERIFY_PAGE.due, '查应出库日期') + '。' :
+        errorText(err) + (cancelled ? '' : '\n出错的那一步：' + run.step + '。卡片上仍是上一次查到的数。'));
+    } finally {
+      saveDueStore();
       state.run = null;
       setRunning(false);
       scheduleAuto();
@@ -1402,7 +1574,7 @@
 
   tab.addEventListener('click', open);
   closeBtn.addEventListener('click', close);
-  runBtn.addEventListener('click', start);
+  runBtn.addEventListener('click', () => { state.autoHold = false; start(); });
   stopBtn.addEventListener('click', () => { if (state.run) { state.run.cancelled = true; setStatus('loading', '正在停止…'); } });
   autoSel.addEventListener('change', () => { state.prefs.auto = num(autoSel.value); savePrefs(); scheduleAuto(); if (state.board) render(); });
   sowSel.addEventListener('change', () => { state.filter.sow = sowSel.value; render(); });
@@ -1422,7 +1594,12 @@
     getBoard: () => state.board,
     getData: () => state.data,
     getLastError: () => state.lastError, // 最近一次 WMS 报错：哪一步、哪个接口、编码、原话和原始返回
-    setFilter: (f) => { Object.assign(state.filter, f || {}); if (f && f.status) state.filter.status = new Set(f.status); if (state.board) render(); },
+    setFilter: (f) => {
+      Object.assign(state.filter, f || {});
+      if (f && f.status) state.filter.status = new Set(f.status);
+      state.filter.due = new Set((f && f.due) || state.filter.due || []);
+      if (state.board) render();
+    },
     config: CONFIG,
   };
 
