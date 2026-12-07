@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TTP WMS 合流看板
 // @namespace    yqn.ttp.mergeboard
-// @version      0.3.3
-// @description  在 TikTok WMS 页面内看还没取消、还没进复核的普通拣选单现在走到哪一步：已创建、待拣选、已分配、拣选中、已拣选、合流中、合流完成、待播种、播种中；一张拣选单一张卡片，带拣选容器（拣选员、已拣 / 应拣件数、拣选用时）、合流库位和各应出库日期的出库单数
+// @version      0.3.4
+// @description  在 TikTok WMS 页面内看还没取消、还没进复核的普通拣选单现在走到哪一步：待拣选（WMS 里的已创建 / 待拣选 / 已分配，卡片上标出是哪一种）、拣选中、已拣选、合流中、合流完成、待播种、播种中；一张拣选单一张卡片，带拣选容器（拣选员、已拣 / 应拣件数、拣选用时）、合流库位和各应出库日期的出库单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-merge-board.user.js
 // @downloadURL  https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-merge-board.user.js
@@ -115,8 +115,8 @@
   // 拣选单状态（取自拣选单列表页的状态下拉框，顺序也照它）：300 已创建 / 303 待拣选 / 350 已分配 / 301 拣选中 / 302 已拣选 / 600 拣选取消
   const PICKED = 302;
   const PICK_STATUS = { 300: '已创建', 303: '待拣选', 350: '已分配', 301: '拣选中', 302: '已拣选', 600: '拣选取消' };
-  // 还没开始拣的三种状态 → 卡片状态
-  const PRE_PICK = { 300: 'created', 303: 'waitpick', 350: 'assigned' };
+  // 还没开始拣的三种状态：看板上合成一个「待拣选」，卡片上另外标出 WMS 里是哪一种（用户 2026-12-07 定的）
+  const PRE_PICK = [300, 303, 350];
   const TASK_STATUS = { 100: '已创建', 200: '待领取', 250: '已领取', 300: '处理中', 500: '已完成', 510: '异常完成' };
   const TASK_DONE = [500, 510];
   const TASK_NAME = { merge_in: '合流移入', merge_out: '合流移出', sorting: '播种', pick: '拣选' };
@@ -124,9 +124,7 @@
   const RCS_STATE = { 10: '待执行', 20: '执行中', 30: '机分完成', 40: '波次完成', 42: '强制完成', 60: '暂停', 80: '挂起', 90: '取消' };
   // 卡片的状态，按作业流程的先后排
   const STATUS = [
-    { key: 'created', text: '已创建', since: '创建', desc: 'WMS 里拣选单是「已创建」，还没开始拣' },
-    { key: 'waitpick', text: '待拣选', since: '创建', desc: 'WMS 里拣选单是「待拣选」，还没开始拣' },
-    { key: 'assigned', text: '已分配', since: '创建', desc: 'WMS 里拣选单是「已分配」，还没开始拣' },
+    { key: 'waitpick', text: '待拣选', since: '创建', desc: '还没开始拣：WMS 里拣选单是「已创建」「待拣选」或「已分配」，卡片上标了是哪一种' },
     { key: 'picking', text: '拣选中', since: '开始拣选', desc: '还在拣，合流移入还没开始' },
     { key: 'picked', text: '已拣选', since: '拣选完成', desc: '拣完了，合流还没开始；无需播种的单拣完也停在这里' },
     { key: 'merging', text: '合流中', since: '开始合流', desc: '合流移入已经开始，还没全部完成' },
@@ -281,7 +279,7 @@
 
   function buildCard(p, tasks, rcsRec, nowSec, tz, rbInfo, dueInfo) {
     const pickStatus = num(p.pick_order_status);
-    const pre = PRE_PICK[pickStatus] || ''; // 还没开始拣的单
+    const pre = PRE_PICK.indexOf(pickStatus) >= 0 ? 'waitpick' : ''; // 还没开始拣的单
     const ins = tasks.filter((t) => t.task_type === 'outbound_merge' && t.task_sub_type === 'merge_in');
     const outs = tasks.filter((t) => t.task_type === 'outbound_merge' && t.task_sub_type === 'merge_out');
     const sorts = tasks.filter((t) => t.task_type === 'sorting');
@@ -313,7 +311,7 @@
     else if (mergeIn.total && mergeIn.done === mergeIn.total && pickStatus === PICKED) status = 'merged';
     else if (mergeIn.started > 0 || mergeOut.started > 0) status = 'merging';
     else if (pickStatus === PICKED) status = 'picked';
-    // 还没开始拣的：WMS 里是什么状态就显示什么状态
+    // 还没开始拣的：不管 WMS 里是已创建、待拣选还是已分配，都算「待拣选」
     else status = pre || 'picking';
 
     // 进入现在这个状态的时间，用来算「已经等了多久」
@@ -382,6 +380,7 @@
       status,
       statusText: STATUS_BY[status].text,
       pickStatus,
+      pickStatusText: PICK_STATUS[pickStatus] || String(pickStatus), // WMS 里拣选单自己的状态
       prePick: !!pre,
       created: num(p.create_time),
       sowMode,
@@ -410,6 +409,13 @@
     };
   }
 
+  // 「待拣选」的卡片里，WMS 状态是已创建 / 待拣选 / 已分配的各有几张：[{ code, text, n }]，没有的不列
+  function preBreakdown(cards) {
+    return PRE_PICK.map((code) => ({ code, text: PICK_STATUS[code], n: cards.filter((c) => c.status === 'waitpick' && c.pickStatus === code).length }))
+      .filter((x) => x.n > 0);
+  }
+  const preText = (list) => list.map((x) => x.text + ' ' + x.n + ' 张').join(' · ');
+
   // picks：拣选单列表的原始记录；tasks：合流 + 播种任务；rcsList：RCS 波次列表（no = 拣选单号）；
   // rbMap：拣选单号 → { loc, task }，已经查到的合流库位；dueMap：拣选单号 → 各应出库日期的出库单数
   function buildBoard(picks, tasks, rcsList, nowSec, tz, rbMap, dueMap) {
@@ -433,7 +439,7 @@
     const counts = {};
     STATUS.forEach((s) => { counts[s.key] = 0; });
     cards.forEach((c) => { counts[c.status]++; });
-    return { cards, hiddenCards, counts, total: cards.length, nowSec, tz };
+    return { cards, hiddenCards, counts, preCounts: preBreakdown(cards), total: cards.length, nowSec, tz };
   }
 
   // 一张卡片上有哪些应出库日期（已取消的出库单不算）。一个都没有 = 还没查 / 没查到 / 出库单全取消了或没有应出库时间，归到「未查到」
@@ -837,9 +843,7 @@
     '.bar label { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }',
     '.bar .sp { margin-left: auto; }',
     // 每种状态一套颜色：--c 主色，--bg 卡片底色，--bd 卡片边线
-    '.s-created { --c: #8d6e63; --bg: #faf6f4; --bd: #dccbc4; }',
     '.s-waitpick { --c: #0e8f9c; --bg: #eefafb; --bd: #a9dde3; }',
-    '.s-assigned { --c: #a67c00; --bg: #fdf9e6; --bd: #e6d28a; }',
     '.s-picking { --c: #6b7785; --bg: #f7f8fa; --bd: #dfe2e8; }',
     '.s-picked { --c: #1d6fe0; --bg: #edf4ff; --bd: #c5dbfa; }',
     '.s-merging { --c: #d9730d; --bg: #fff4e6; --bd: #f7d7ae; }',
@@ -870,6 +874,14 @@
     '.ph { display: flex; align-items: center; gap: 8px; }',
     '.no { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }',
     '.no .pre { color: #86909c; font-weight: 400; font-size: 12px; }',
+    // 待拣选的卡片上，WMS 里是已创建 / 待拣选 / 已分配哪一种：三种各一个颜色
+    '.sub { margin-left: auto; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--pc, #86909c); color: var(--pc, #4e5969); background: #fff;',
+    '  font-size: 12px; font-weight: 600; white-space: nowrap; }',
+    '.sub + .badge { margin-left: 0; }',
+    '.sub.p300 { --pc: #8d6e63; }',
+    '.sub.p303 { --pc: #0e8f9c; }',
+    '.sub.p350 { --pc: #a67c00; }',
+    '.sh .d b { font-weight: 600; color: #4e5969; }',
     '.badge { margin-left: auto; padding: 3px 11px; border-radius: 999px; background: var(--c); color: #fff; font-size: 13px; font-weight: 600; white-space: nowrap; }',
     '.meta { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; font-size: 12px; color: #4e5969; }',
     '.tag { padding: 1px 7px; border-radius: 4px; background: rgba(0,0,0,0.06); white-space: nowrap; }',
@@ -1132,7 +1144,7 @@
   }
 
   function cardEl(c, tz, q, today) {
-    const early = ['created', 'waitpick', 'assigned', 'picking'].indexOf(c.status) >= 0;
+    const early = ['waitpick', 'picking'].indexOf(c.status) >= 0;
     const card = el('div', 'pc s-' + c.status + (c.prePick && early ? ' notyet' : ''));
 
     const ph = el('div', 'ph');
@@ -1140,7 +1152,14 @@
     const cut = Math.max(0, c.pickNo.length - 5);
     no.append(el('span', 'pre', c.pickNo.slice(0, cut)), document.createTextNode(c.pickNo.slice(cut)));
     no.title = c.pickNo;
-    ph.append(no, el('span', 'badge', c.statusText));
+    ph.append(no);
+    // 待拣选是三种 WMS 状态合起来的，这里标出这一张在 WMS 里到底是哪一种
+    if (c.status === 'waitpick') {
+      const sub = el('span', 'sub p' + c.pickStatus, 'WMS：' + c.pickStatusText);
+      sub.title = '这张拣选单在 WMS 里的状态是「' + c.pickStatusText + '」。已创建、待拣选、已分配在看板上都算「待拣选」';
+      ph.append(sub);
+    }
+    ph.append(el('span', 'badge', c.statusText));
     card.append(ph);
 
     const meta = el('div', 'meta');
@@ -1230,7 +1249,7 @@
     STATUS.forEach((s) => {
       const chip = el('span', 'chip s-' + s.key + (state.filter.status.has(s.key) ? ' on' : '') + (b.counts[s.key] ? '' : ' zero'));
       chip.append(el('span', 'dot'), document.createTextNode(s.text + ' '), el('span', 'n', String(b.counts[s.key])));
-      chip.title = s.desc + '（可以多选）';
+      chip.title = s.desc + (s.key === 'waitpick' && b.preCounts.length ? '。现在：' + preText(b.preCounts) : '') + '（可以多选）';
       chip.addEventListener('click', () => {
         if (state.filter.status.has(s.key)) state.filter.status.delete(s.key);
         else state.filter.status.add(s.key);
@@ -1311,7 +1330,10 @@
       if (!cards.length) return;
       const sec = el('div', 'sec s-' + s.key);
       const sh = el('div', 'sh');
-      sh.append(el('span', 'dot'), document.createTextNode(s.text + ' '), el('span', 'cnt', cards.length + ' 张'), el('span', 'd', s.desc));
+      const desc = el('span', 'd', s.desc);
+      // 待拣选：这一组里已创建 / 待拣选 / 已分配各几张
+      if (s.key === 'waitpick') desc.append(document.createTextNode('　'), el('b', '', preText(preBreakdown(cards))));
+      sh.append(el('span', 'dot'), document.createTextNode(s.text + ' '), el('span', 'cnt', cards.length + ' 张'), desc);
       const grid = el('div', 'grid');
       cards.forEach((c) => grid.append(cardEl(c, d.tz, q, today)));
       sec.append(sh, grid);
@@ -1470,8 +1492,8 @@
       const extra = [];
       if (rbDone) extra.push(rbDone + ' 个查合流库位');
       if (dueCalls) extra.push(dueCalls + ' 个查 ' + (dueDone + dueFail.picks.length) + ' 张拣选单的应出库日期');
-      const preN = b.cards.filter((c) => c.prePick).length;
-      let msg = '刷新完成（' + fmtClock(data.asOf, data.tz) + '）：已创建 ~ 已拣选的普通拣选单 ' + b.total + ' 张（其中还没开始拣的 ' + preN + ' 张），拣选、合流和播种任务 ' + data.tasks.length +
+      const preN = b.counts.waitpick;
+      let msg = '刷新完成（' + fmtClock(data.asOf, data.tz) + '）：已创建 ~ 已拣选的普通拣选单 ' + b.total + ' 张（其中待拣选 ' + preN + ' 张' + (b.preCounts.length ? '：' + preText(b.preCounts) : '') + '），拣选、合流和播种任务 ' + data.tasks.length +
         ' 条，发了 ' + run.calls + ' 个 WMS 请求' + (extra.length ? '（其中 ' + extra.join('、') + '）' : '') + '。';
       if (b.hiddenCards.length) msg += '另有 ' + b.hiddenCards.length + ' 张拣选单没有对应的出库单，没有显示。';
       const notes = [];
