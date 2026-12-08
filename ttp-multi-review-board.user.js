@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TTP WMS 一单多复核看板
 // @namespace    yqn.ttp.multireview
-// @version      0.1.3
-// @description  在 TikTok WMS 页面内看一单多拣选单的复核进度：一张复核中的拣选单一张卡片，写共多少单、已复核多少单、每个复核员复核了多少、第一个到最后一个包裹用了多久；带各应出库日期还没复核的单数
+// @version      0.3.0
+// @description  在 TikTok WMS 页面内看一单多拣选单的复核进度：一张复核中的拣选单一张卡片，写共多少单、已复核多少单、每个复核员做了几个出库复核任务、多少件、多少单、用了多久，整张单的复核总人时；带各应出库日期还没复核的单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-multi-review-board.user.js
 // @downloadURL  https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-multi-review-board.user.js
@@ -17,7 +17,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.1.3';
+  const VERSION = '0.3.0';
   const IN_PAGE = typeof window !== 'undefined' && typeof document !== 'undefined';
   // 脚本申请了油猴的存储权限，这种情况下脚本里的 window 可能是油猴包过一层的，页面真正的 window 是 unsafeWindow。
   // WMS 的签名组件挂在页面自己的 XMLHttpRequest 上，取数必须用 PAGE 上的那个
@@ -47,6 +47,11 @@
       // 一单多的也是这个类型（子类型 pick_before_sorting），任务是播种过程中一批一批建出来的；
       // 没复核的包裹状态是 100、操作人写的是 automation（不是复核员）；出库单取消了的包裹，任务状态是 600
       recheckTypes: ['package_recheck'],
+      // 出库复核任务：按拣选单号查。系统把一张拣选单分成若干个出库复核任务（一面播种墙一个，容器号 VRW 开头），一个任务只归一个复核员，
+      // 带领取时间、完成时间、应复核 / 已复核件数。复核用时按它算（用户 2026-12-08 定的）。
+      // 2026-12-08 在真 WMS 上看了三张拣选单：512 / 470 / 511 单各分成 32 / 30 / 32 个任务（约 16 单一个）；一个请求可以查几张拣选单
+      reviewTypes: ['review'],
+      reviewOrdersPerTask: 16, // 估一张拣选单有多少个出库复核任务用的：单数 ÷ 16，再加 1。用来把几张拣选单凑成一页（100 条）查
       // 一次查多少个包裹。这个接口同一秒创建的任务翻页会漏，所以让一批正好是一页（每页最多 100），不翻页
       pkgBatch: 100,
       pageSize: 100, // 这个接口每页最多 100，传更大只回 10 条
@@ -71,6 +76,20 @@
       // 一次刷新最多为复核任务发多少个请求，没查完的下次刷新接着查。一单多的拣选单一张四五百单，
       // 第一次查一张要 5 个左右；查过的包裹只要复核完了就记住不再查，之后每次刷新只查还没复核完的
       maxCalls: 150,
+    },
+    detail: {
+      // 任务明细：按任务号查一个出库复核任务里的每一行（一行是一张出库单里的一个货品，带出库单号、包裹号、状态）。
+      // 每个复核员的包裹量从这里数：任务里的出库单去重，看复核完了几张（用户 2026-12-08 定的）。
+      // 只能一个任务查一次，全看板近千个任务，所以不自动全查：点卡片上的「查包裹量」才查那一张（用户定的），
+      // 查过的记在油猴存储里，已完成的任务不再查；之后每次刷新只补查这些卡片里件数有变化的任务
+      apiPath: '/api/v1/supply_chain_wms/pc/base/task/list_task',
+      pageSize: 100, // 页面自己用的是每页 10 行；2026-12-08 实测每页 100 行可以，一个任务（三四十行）一个请求拿全
+      maxPages: 20,
+      clickMaxCalls: 150, // 点一次「查包裹量」最多发多少个请求
+      maxCalls: 60, // 一次刷新最多为补查发多少个请求，没查完的下次刷新接着查
+    },
+    reviewTask: {
+      maxCalls: 40, // 一次刷新最多为出库复核任务发多少个请求（三张四五百单的拣选单 1 个请求），没查完的下次刷新接着查
     },
     ui: {
       peopleShown: 8, // 卡片上先列几个复核员，再多的收在「另外 N 人」里，点一下展开
@@ -105,7 +124,7 @@
   // 卡片的状态。WMS 里都是「复核中」，看板上按有没有包裹开始复核分成两种
   const STATUS = [
     { key: 'waitreview', text: '待复核', desc: 'WMS 里拣选单已经是「复核中」，但还没有包裹开始复核' },
-    { key: 'reviewing', text: '复核中', desc: '已经开始复核：已复核多少单、每个复核员复核了多少、第一个到最后一个包裹用了多久' },
+    { key: 'reviewing', text: '复核中', desc: '已经开始复核：已复核多少单、还剩哪些没复核、复核总人时、每个复核员做了几个任务多少件用了多久' },
   ];
   const STATUS_BY = {};
   STATUS.forEach((s, i) => { s.order = i; STATUS_BY[s.key] = s; });
@@ -376,6 +395,119 @@
     };
   }
 
+  // 出库复核任务只留用得上的几项：s = 领取时间，f = 完成时间，cont = 播种墙的容器号，eq / aq = 应复核 / 已复核件数
+  const liteRv = (t) => ({
+    no: String(t.task_batch_no || ''), pick: String(t.releated_order_no || ''), op: String(t.operator || '').trim(), st: num(t.status),
+    s: num(t.fetch_time) || num(t.start_time), f: num(t.finish_time), cont: String(t.container_code || '').trim(),
+    eq: num(t.expected_qty), aq: num(t.actual_qty),
+  });
+
+  // 一个出库复核任务现在的样子：状态 + 已复核件数。明细是按这个样子查的；之后它变了，记着的明细就过期了，要重查
+  const taskSig = (t) => t.st + ':' + t.aq;
+
+  // 一个出库复核任务的明细（一行是一张出库单里的一个货品）→ 这个任务里一共几张出库单、复核完了几张。
+  // 用户 2026-12-08 定的：出库单去重，看完成数量。一张出库单的每一行都完成了才算复核完；已取消的行不算，整张都取消的出库单不计入
+  function detailSummary(rows) {
+    const by = new Map();
+    let lines = 0;
+    (rows || []).forEach((x) => {
+      const no = String(x.source_order_no || x.operate_unit_code || '').trim();
+      if (!no) return;
+      lines++;
+      let o = by.get(no);
+      if (!o) { o = { live: 0, done: 0 }; by.set(no, o); }
+      const st = num(x.status);
+      if (cancelSt(st)) return;
+      o.live++;
+      if (doneSt(st)) o.done++;
+    });
+    let orders = 0;
+    let done = 0;
+    by.forEach((o) => { if (!o.live) return; orders++; if (o.done === o.live) done++; });
+    return { lines, orders, done };
+  }
+
+  // 一张拣选单的出库复核任务 → 每个复核员的用时、整张单的复核总人时（用户 2026-12-08 定的）：
+  //   一个任务的用时 = 完成 − 领取；每个复核员 = 他在这张单上已完成的任务用时相加；整张单 = 所有已完成任务用时相加（总人时）。
+  // 任务缺一两件货就会一直挂着，挂了很久才完成的也照原样加进去（真数据里见过挂 9 小时的；问过用户，定的是全部照原样相加）。
+  // 还没完成的任务没有完成时间，不加进合计（这一条是我定的），单独记：几个、从领取到现在一共多久。
+  // 还没人领取的任务，上面写的操作人不是复核员，只记个数。
+  // details：任务号 → { sig, orders, done }，查过明细的任务才有（见 detailSummary）。有的话顺带数出每个复核员的包裹量：
+  // orders = 他的任务里一共几张出库单，ordersDone = 复核完了几张，detTasks = 他有几个任务查过明细，stale = 其中几个查完之后任务又变了
+  function reviewTime(tasks, nowSec, details) {
+    const people = new Map();
+    const out = { tasks: 0, done: 0, doing: 0, idle: 0, sec: 0, doingSec: 0, qty: 0, eq: 0, claimed: 0, detTasks: 0, stale: 0, orders: 0, ordersDone: 0, list: [], people: [] };
+    (tasks || []).forEach((t) => {
+      if (cancelSt(t.st)) return;
+      out.tasks++;
+      if (!t.s) { out.idle++; return; }
+      const name = t.op || '（没记复核员）';
+      let p = people.get(name);
+      if (!p) { p = { name, tasks: 0, done: 0, doing: 0, sec: 0, doingSec: 0, qty: 0, eq: 0, detTasks: 0, stale: 0, orders: 0, ordersDone: 0, list: [] }; people.set(name, p); }
+      const fin = doneSt(t.st) && t.f > 0;
+      const dur = Math.max(0, (fin ? t.f : nowSec) - t.s);
+      const d = details && details.get ? details.get(t.no) : null;
+      const stale = !!d && d.sig !== taskSig(t);
+      const item = { no: t.no, cont: t.cont, op: name, s: t.s, f: fin ? t.f : 0, dur, eq: t.eq, aq: t.aq, orders: d ? d.orders : null, ordersDone: d ? d.done : null, stale };
+      p.tasks++;
+      p.qty += t.aq;
+      p.eq += t.eq;
+      p.list.push(item);
+      out.claimed++;
+      out.qty += t.aq;
+      out.eq += t.eq;
+      out.list.push(item);
+      if (d) {
+        p.detTasks++; p.orders += d.orders; p.ordersDone += d.done;
+        out.detTasks++; out.orders += d.orders; out.ordersDone += d.done;
+        if (stale) { p.stale++; out.stale++; }
+      }
+      if (fin) { p.done++; p.sec += dur; out.done++; out.sec += dur; }
+      else { p.doing++; p.doingSec += dur; out.doing++; out.doingSec += dur; }
+    });
+    people.forEach((p) => p.list.sort((a, b) => a.s - b.s || a.cont.localeCompare(b.cont)));
+    out.list.sort((a, b) => b.dur - a.dur || a.cont.localeCompare(b.cont)); // 用时长的在前
+    // 件数多的在前
+    out.people = Array.from(people.values()).sort((a, b) => b.qty - a.qty || b.sec - a.sec || a.name.localeCompare(b.name));
+    return out;
+  }
+
+  // 一个出库复核任务的明细，翻页拉完（一般三四十行，一页就够）
+  async function collectDetail(fetchPage, taskNo) {
+    const size = CONFIG.detail.pageSize;
+    const rows = [];
+    let pages = 1;
+    let calls = 0;
+    for (let page = 1; page <= pages && page <= CONFIG.detail.maxPages; page++) {
+      const data = await fetchPage({ task_batch_no: taskNo, pagination: { page, size } });
+      calls++;
+      const list = data.task_list || [];
+      list.forEach((x) => rows.push(x));
+      const pg = data.pagination || {};
+      const total = num(pg.total);
+      pages = num(pg.total_page) || (total ? Math.ceil(total / size) : (list.length >= size ? page + 1 : page));
+      if (!list.length) break;
+    }
+    return { rows, calls };
+  }
+
+  // 查出库复核任务时，一个请求放哪几张拣选单：按单数估任务数，凑到一页（100 条）左右。list：[{ pickNo, orders }]
+  function reviewGroups(list) {
+    const per = Math.max(1, CONFIG.task.reviewOrdersPerTask);
+    const size = CONFIG.task.pageSize;
+    const groups = [];
+    let cur = [];
+    let est = 0;
+    (list || []).forEach((x) => {
+      const e = Math.ceil(num(x.orders) / per) + 1;
+      if (cur.length && est + e > size) { groups.push(cur); cur = []; est = 0; }
+      cur.push(x.pickNo);
+      est += e;
+    });
+    if (cur.length) groups.push(cur);
+    return groups;
+  }
+
   // 一张拣选单算不算已经复核完：名下每一单要么已复核、要么已取消（用户 2026-12-08 定的）。
   // 这种拣选单在 WMS 里常常还一直挂着「复核中」（多半是因为有取消的出库单），看板把它当成复核完成，不再显示。
   // 判断要等反查过出库单、包裹的复核任务也查过：没有还没复核完的包裹了（复核完的、取消的都已经从 left 里拿掉）。
@@ -431,7 +563,7 @@
     return { due, info, agg };
   }
 
-  // ctx：{ due: 各应出库日期的出库单数, pkg: 包裹的总数和还没复核完的, agg: 已复核的汇总, live, revAt }
+  // ctx：{ due: 各应出库日期的出库单数, pkg: 包裹的总数和还没复核完的, agg: 已复核的汇总, live, revAt, rvt: { at, tasks: 出库复核任务 }, det: 任务号 → 明细的汇总 }
   function buildCard(p, nowSec, tz, ctx) {
     const c = ctx || {};
     const orders = num(p.outbound_order_num);
@@ -466,6 +598,10 @@
       pickEnd,
       reviewStart,
       review,
+      // 复核用时和每个复核员（按出库复核任务算）：{ tasks, done, doing, idle, sec: 总人时, doingSec, qty, claimed, detTasks,
+      //   people: [{ name, tasks, done, doing, sec, qty, eq, detTasks, orders, ordersDone, list }], list }，还没查到时是 null
+      time: c.rvt ? reviewTime(c.rvt.tasks, nowSec, c.det) : null,
+      timeAt: c.rvt ? num(c.rvt.at) : 0,
       // 各应出库日期的出库单数：{ days: [{ day, n }], total, cancelled, noDate, rows, at }，还没查到时是 null
       due: c.due || null,
       since,
@@ -494,7 +630,7 @@
         done.push({ pickNo: no, created, orders: num(p.outbound_order_num), reviewed: a.n, cancelled: num(info.cancelled) + a.late, last: a.last });
         return;
       }
-      cards.push(buildCard(p, nowSec, tz, { due: get(m.due), pkg: info, agg: get(m.agg), live: get(m.live), revAt: get(m.revAt) }));
+      cards.push(buildCard(p, nowSec, tz, { due: get(m.due), pkg: info, agg: get(m.agg), live: get(m.live), revAt: get(m.revAt), rvt: get(m.rvt), det: m.det }));
     });
     // 同一状态里等得最久的排前面，没有时间的排最后
     cards.sort((a, b) => STATUS_BY[a.status].order - STATUS_BY[b.status].order ||
@@ -511,14 +647,15 @@
   }
 
   // 卡片过不过筛选：状态（没选 = 全部）、应出库日期（没选 = 全部；选了几个就看包含其中任意一个的）、
-  // 搜索（拣选单号 / 复核员 / 还没复核的包裹的容器号或包裹号）
+  // 搜索（拣选单号 / 出库复核任务的复核员 / 还没复核的包裹的容器号或包裹号）
   function cardVisible(c, f) {
     if (f.status && f.status.size && !f.status.has(c.status)) return false;
     if (f.due && f.due.size && !dueKeys(c).some((k) => f.due.has(k))) return false;
     const q = String(f.q || '').trim().toLowerCase();
     if (!q) return true;
     const has = (v) => String(v).toLowerCase().indexOf(q) >= 0;
-    return has(c.pickNo) || (!!c.review && (c.review.people.some((x) => has(x.name)) || c.review.leftList.some((x) => has(x.cont) || has(x.pkg))));
+    // 复核员看的是出库复核任务的领取人（卡片上列出来的那些）
+    return has(c.pickNo) || (!!c.review && c.review.leftList.some((x) => has(x.cont) || has(x.pkg))) || (!!c.time && c.time.people.some((x) => has(x.name)));
   }
 
   // 拣选单列表：一页一页拉到完。接口没给总页数时，这一页拉满了就再翻一页
@@ -630,7 +767,7 @@
 
   if (!IN_PAGE) {
     module.exports = { VERSION, CONFIG, STATUS, SHOWN, PICK_STATUS, buildBoard, buildCard, cardVisible, collectPicks, collectTasks, collectOrders,
-      pkgList, pkgInfo, dueSummary, dueKeys, DUE_NONE, bestByPkg, newAgg, foldDone, foldBatch, reviewSummary, reviewDone, leftDesc, packPick, unpackPick,
+      pkgList, pkgInfo, dueSummary, dueKeys, DUE_NONE, bestByPkg, newAgg, foldDone, foldBatch, reviewSummary, reviewDone, liteRv, taskSig, detailSummary, collectDetail, reviewTime, reviewGroups, leftDesc, packPick, unpackPick,
       isCancelled, lite, sowModeOf, dayKey, taskWindow, fmtTime, fmtShort, durText, tieTimes };
     return;
   }
@@ -931,6 +1068,10 @@
   const state = {
     run: null, data: null, board: null,
     due: new Map(), pkg: new Map(), agg: new Map(), live: new Map(), revAt: new Map(),
+    // rvt：拣选单号 → { at, tasks }，这张拣选单的出库复核任务（算复核用时用）。只记在内存里，每次刷新都重查
+    rvt: new Map(),
+    // det：任务号 → { pick, sig, orders, done, lines, at }，查过明细的出库复核任务（数包裹量用），记在油猴存储里
+    det: new Map(),
     // 反查出库单时报过错的拣选单：拣选单号 → { at, text }
     pkgErr: new Map(), lastError: null,
     // 接口连着报错后暂停查询：{ until, text }；WMS 要求滑块验证时是 { until: Infinity, text, verify: true }，一直停到人重新勾选
@@ -967,6 +1108,24 @@
     writeStore(STORE_KEY, JSON.stringify(out));
   }
   loadStores();
+
+  // 任务明细的汇总另存一份：任务号 → [拣选单号, 查的时候任务的样子, 一共几张出库单, 复核完几张, 几行, 什么时候查的]
+  const DET_KEY = 'ttpMultiReviewTaskDetail';
+  function loadDetStore() {
+    let saved = {};
+    try { saved = JSON.parse(readStore(DET_KEY) || '{}') || {}; } catch (e) { /* 读不到就当没记过 */ }
+    Object.keys(saved).forEach((no) => {
+      const x = saved[no];
+      if (!Array.isArray(x) || !x[0]) return;
+      state.det.set(no, { pick: String(x[0]), sig: String(x[1]), orders: num(x[2]), done: num(x[3]), lines: num(x[4]), at: num(x[5]) });
+    });
+  }
+  function saveDetStore() {
+    const out = {};
+    state.det.forEach((d, no) => { out[no] = [d.pick, d.sig, d.orders, d.done, d.lines, d.at]; });
+    writeStore(DET_KEY, JSON.stringify(out));
+  }
+  loadDetStore();
 
   // WMS 要求滑块验证时写给人看的话
   function verifyText(detail) {
@@ -1009,7 +1168,9 @@
   revBox.checked = state.prefs.showRev;
   revLab.append(revBox, document.createTextNode('查复核明细'));
   revLab.title = '勾上后，每张拣选单会多查两步：① 按拣选单反查名下的出库单，拿包裹号和应出库日期（交易发货单接口，一张拣选单 1 个请求，超过 500 单的 2 个；' +
-    '查到后记住不再查。这个接口请求多了 WMS 会要求滑块验证）；② 按包裹查复核任务（100 个包裹 1 个请求；已经复核完的包裹记住不再查，之后每次刷新只查还没复核完的）。' +
+    '查到后记住不再查。这个接口请求多了 WMS 会要求滑块验证）；② 按包裹查复核记录（100 个包裹 1 个请求；已经复核完的包裹记住不再查，之后每次刷新只查还没复核完的）；' +
+    '③ 按拣选单查出库复核任务，算每个复核员的任务数、件数、用时（三张四五百单的拣选单 1 个请求，每次刷新都查）。' +
+    '每个复核员的包裹量另外要查任务明细，不自动查：点卡片上的「查包裹量」才查那一张。' +
     '不勾就只拉拣选单列表：卡片上只有单数和开始复核的时间';
   const shown = el('span', 'hint sp');
   bar.append(chips, qInput, shown);
@@ -1032,7 +1193,7 @@
     const d = state.data;
     if (!d) { state.board = null; return; }
     state.board = buildBoard(d.picks, Math.floor(Date.now() / 1000), d.tz,
-      { due: state.due, pkg: state.pkg, agg: state.agg, live: state.live, revAt: state.revAt });
+      { due: state.due, pkg: state.pkg, agg: state.agg, live: state.live, revAt: state.revAt, rvt: state.rvt, det: state.det });
   }
 
   // 反查出库单这一步现在是不是停着（滑块验证 / 连着报错），或者这一张报过错
@@ -1044,7 +1205,7 @@
   function relookEl(at, tz, pickNo) {
     const again = el('span', 'relook', '重查');
     again.title = '这张拣选单的出库单是 ' + fmtTime(Math.floor(at / 1000), tz) + ' 查的，查到后不再自动重查。点一下把这一张从头重新查一遍' +
-      '（出库单 1～2 个请求 + 它全部包裹的复核任务，100 个包裹 1 个请求），不整个刷新';
+      '（出库单 1～2 个请求 + 它全部包裹的复核记录，100 个包裹 1 个请求 + 出库复核任务 1 个请求），不整个刷新';
     again.addEventListener('click', (ev) => { ev.stopPropagation(); lookupOne(pickNo, true); });
     return again;
   }
@@ -1114,7 +1275,7 @@
 
   const leftLine = (x) => (x.cont || '（没有容器号）') + '  ' + x.pkg + '  ' + leftDesc(x);
 
-  // 卡片下半部分：复核进度、还没复核的、时长、每个复核员
+  // 卡片下半部分：复核进度、还没复核的（复核用时和复核员在 timeEl）
   function reviewEl(c, tz, q, today) {
     const frag = document.createDocumentFragment();
     const r = c.review;
@@ -1156,17 +1317,6 @@
       frag.append(box);
     }
 
-    const span = el('div', 'line');
-    if (r.first && r.last) {
-      span.append(document.createTextNode('第一个包裹 ' + fmtShort(r.first, tz, today) + ' → 最后一个 ' + fmtShort(r.last, tz, today) + ' · 用了 '));
-      span.append(el('b', '', durText(r.span)));
-      span.append(el('span', 'muted', ' · 最后一个在 ' + durText(r.sinceLast) + '前'));
-      span.title = '第一个包裹开始复核 → 最后一个已复核的包裹完成，整张拣选单算一个时长';
-    } else {
-      span.append(el('span', 'muted', r.queried ? '还没有复核完的包裹' : ''));
-    }
-    frag.append(span);
-
     const notes = [];
     // 已取消的单数写在「未复核」那一行末尾；其中反查出库单之后才取消的在这里补一句
     if (r.late) notes.push('其中 ' + r.late + ' 单是反查出库单之后才取消的，已从总数里扣掉');
@@ -1178,37 +1328,90 @@
     if (!r.rows) notes.push(c.orders ? '没查到出库单（拣选单上写着 ' + c.orders + ' 单）' : '没有出库单');
     else if (r.total + r.cancelled + r.noPkg !== c.orders) notes.push('拣选单上写着 ' + c.orders + ' 单，查到 ' + (r.total + r.cancelled + r.noPkg) + ' 张出库单');
     if (notes.length) frag.append(el('div', 'foot', notes.join(' · ')));
+    return frag;
+  }
 
-    if (r.people.length) {
-      const rv = el('div', 'rv');
-      rv.append(el('span', 'lab', '复核员 ' + r.people.length + ' 人 · 复核单数 · 第一个 → 最后一个包裹 · 时长'));
-      const limit = CONFIG.ui.peopleShown;
-      // 搜到了收起来的复核员时，这张卡片自动全部展开
-      const hidden = r.people.slice(limit);
-      const open = state.expanded.has(c.pickNo) || hidden.some((x) => hit(x.name));
-      (open ? r.people : r.people.slice(0, limit)).forEach((x) => {
-        const row = el('div', 'rr');
-        const qty = el('span', 'rq');
-        qty.append(el('b', '', String(x.n)), document.createTextNode(' 单'));
-        row.append(el('span', 'rn', x.name), qty,
-          el('span', 'rt', x.first && x.last ? fmtShort(x.first, tz, today) + ' → ' + fmtShort(x.last, tz, today) : ''),
-          el('span', 'rd', x.first && x.last ? durText(x.span) : ''));
-        row.title = x.name + ' 复核了 ' + x.n + ' 单' + (r.reviewed ? '（占已复核的 ' + Math.round((x.n / r.reviewed) * 100) + '%）' : '') +
-          (x.first && x.last ? '\n第一个包裹 ' + fmtTime(x.first, tz) + ' 开始 → 最后一个 ' + fmtTime(x.last, tz) + ' 完成，用了 ' + durText(x.span) : '');
-        if (hit(x.name)) row.classList.add('hit');
-        rv.append(row);
-      });
-      if (hidden.length) {
-        const more = el('span', 'more', open ? '收起 ▴' : '另外 ' + hidden.length + ' 人 · 共 ' + hidden.reduce((n, x) => n + x.n, 0) + ' 单 ▾');
-        more.addEventListener('click', () => {
-          if (state.expanded.has(c.pickNo)) state.expanded.delete(c.pickNo);
-          else state.expanded.add(c.pickNo);
-          render();
-        });
-        rv.append(more);
-      }
-      frag.append(rv);
+  // 卡片最下面：复核用时和复核员，都按「出库复核」任务算（用户 2026-12-08 定的，见 reviewTime）：
+  // 每个复核员 = 领取了哪几个任务、这些任务一共多少件、用了多久；包裹量 = 这些任务的明细里出库单去重后复核完了几张（见 detailSummary），
+  // 要点「查包裹量」查过明细才有。按包裹的复核记录数的单数不再放在这里：那是另一步（包裹复核），和出库复核任务的领取人对不上
+  function timeEl(c, tz, q, today) {
+    const frag = document.createDocumentFragment();
+    const r = c.review;
+    const t = c.time;
+    if (!r && !t) return frag;
+    const hit = (v) => !!q && String(v).toLowerCase().indexOf(q) >= 0;
+    const taskLine = (x) => (x.cont || '（没有容器号）') + '  ' + x.op + '  ' + fmtShort(x.s, tz, today) + ' → ' +
+      (x.f ? fmtShort(x.f, tz, today) + '  用时 ' + durText(x.dur) : '还没完成，已 ' + durText(x.dur)) + '  ' + x.aq + ' / ' + x.eq + ' 件' +
+      (x.orders == null ? '' : '  复核完 ' + x.ordersDone + ' / ' + x.orders + ' 单' + (x.stale ? '（查完之后任务又有变化）' : ''));
+
+    const line = el('div', 'line');
+    if (t && t.tasks) {
+      line.append(document.createTextNode('复核总人时 '), el('b', '', durText(t.sec)));
+      const bits = ['已完成 ' + t.done + ' 个'];
+      if (t.doing) bits.push('还在做 ' + t.doing + ' 个');
+      if (t.idle) bits.push('没人领取 ' + t.idle + ' 个');
+      line.append(el('span', 'muted', '（' + t.tasks + ' 个出库复核任务：' + bits.join('、') + '）'));
+      line.title = '系统把这张拣选单分成了 ' + t.tasks + ' 个出库复核任务，一个任务归一个复核员。一个任务的用时 = 完成 − 领取；总人时 = 已完成的任务用时加起来。' +
+        (t.doing ? '\n还在做的 ' + t.doing + ' 个任务没有完成时间，没算进去（从领取到现在合计 ' + durText(t.doingSec) + '）。' : '') +
+        '\n任务缺一两件货会一直挂着，挂了很久才完成的也照原样算在里面。用时最长的几个（播种墙容器  复核员  领取 → 完成  件数）：\n' +
+        t.list.slice(0, 8).map(taskLine).join('\n');
+    } else if (t) {
+      line.append(el('span', 'muted', '还没有出库复核任务'));
+    } else if (state.prefs.showRev) {
+      line.append(el('span', 'muted', '复核用时待查（出库复核任务还没查）'));
     }
+    if (r && r.last) line.append(el('span', 'muted', (line.childNodes.length ? ' · ' : '') + '最后一个包裹在 ' + durText(r.sinceLast) + '前复核完'));
+    if (line.childNodes.length) frag.append(line);
+
+    const list = t ? t.people : [];
+    if (!list.length) return frag;
+    const rv = el('div', 'rv');
+    const lab = el('span', 'lab', '复核员 ' + list.length + ' 人 · 包裹量 · 出库复核任务和件数 · 用时（各任务完成 − 领取，相加）');
+    // 包裹量要查任务明细才有：点一下只查这一张拣选单的。查过的任务记住；件数有变化的任务，之后每次刷新会自动补查
+    const missing = t.claimed - t.detTasks + t.stale;
+    if (missing > 0) {
+      const ask = el('span', 'ask', t.detTasks ? '补查包裹量（还差 ' + missing + ' 个任务）' : '查包裹量');
+      ask.style.marginLeft = '8px';
+      ask.title = '点一下查这张拣选单每个出库复核任务的明细（一个任务 1 个请求，这次约 ' + (missing + 1) + ' 个），' +
+        '数出每个复核员领的任务里复核完了几张出库单（出库单去重）。查过的任务记住，已完成的不再查；之后每次刷新只补查件数有变化的任务。' +
+        '正在刷新的时候点了不起作用，等这一轮查完再点';
+      ask.addEventListener('click', (ev) => { ev.stopPropagation(); loadDetails(c.pickNo); });
+      lab.append(ask);
+    }
+    rv.append(lab);
+    const limit = CONFIG.ui.peopleShown;
+    // 搜到了收起来的复核员时，这张卡片自动全部展开
+    const hidden = list.slice(limit);
+    const open = state.expanded.has(c.pickNo) || hidden.some((x) => hit(x.name));
+    (open ? list : list.slice(0, limit)).forEach((p) => {
+      const row = el('div', 'rr');
+      // 包裹量：他领的任务里复核完了几张出库单。没查明细的空着；只查了一部分任务的后面带省略号
+      const qty = el('span', 'rq');
+      if (p.detTasks) {
+        qty.append(el('b', '', String(p.ordersDone)), document.createTextNode((p.ordersDone < p.orders ? ' / ' + p.orders : '') + ' 单' + (p.detTasks < p.tasks ? '…' : '')));
+      }
+      const dur = el('span', 'rd');
+      if (p.done) dur.append(document.createTextNode(durText(p.sec)));
+      if (p.doing) dur.append(el('span', 'muted', (p.done ? ' ＋' : '') + '在做 ' + p.doing + ' 个'));
+      row.append(el('span', 'rn', p.name), qty, el('span', 'rt', p.tasks + ' 个任务 · ' + (p.qty === p.eq ? p.qty : p.qty + ' / ' + p.eq) + ' 件'), dur);
+      row.title = p.name + ' 领了 ' + p.tasks + ' 个出库复核任务，一共 ' + p.eq + ' 件、已复核 ' + p.qty + ' 件' +
+        (p.detTasks ? '；查过明细的 ' + p.detTasks + ' 个任务里有 ' + p.orders + ' 张出库单，复核完 ' + p.ordersDone + ' 张' : '；包裹量还没查（点上面的「查包裹量」）') +
+        (p.done ? '\n已完成的 ' + p.done + ' 个任务用时相加 ' + durText(p.sec) : '') +
+        (p.doing ? '\n还在做 ' + p.doing + ' 个（从领取到现在合计 ' + durText(p.doingSec) + '，没算进去）' : '') +
+        '\n' + p.list.map(taskLine).join('\n');
+      if (hit(p.name)) row.classList.add('hit');
+      rv.append(row);
+    });
+    if (hidden.length) {
+      const more = el('span', 'more', open ? '收起 ▴' : '另外 ' + hidden.length + ' 人 · 共 ' + hidden.reduce((n, x) => n + x.qty, 0) + ' 件 ▾');
+      more.addEventListener('click', () => {
+        if (state.expanded.has(c.pickNo)) state.expanded.delete(c.pickNo);
+        else state.expanded.add(c.pickNo);
+        render();
+      });
+      rv.append(more);
+    }
+    frag.append(rv);
     return frag;
   }
 
@@ -1251,6 +1454,7 @@
     // 未复核的单各应出库日期多少：勾了「查复核明细」就一直有这一行；没勾但已经有数据也显示
     if (state.prefs.showRev || c.review) card.append(dueEl(c, tz, today));
     card.append(reviewEl(c, tz, q, today));
+    card.append(timeEl(c, tz, q, today));
     return card;
   }
 
@@ -1474,6 +1678,79 @@
     return ok;
   }
 
+  // 查这几张拣选单的出库复核任务（算复核用时用）：几张拣选单凑一页查，查回来一批更新一批。
+  // 返回 false = 没查完（到了一次刷新的上限，或者接口报错）
+  async function queryReviewTasks(pickNos, run, call, win, progress, stats) {
+    const orders = new Map(state.board.cards.map((c) => [c.pickNo, c.orders]));
+    const groups = reviewGroups(pickNos.map((no) => ({ pickNo: no, orders: orders.get(no) || 0 })));
+    for (let i = 0; i < groups.length; i++) {
+      if (stats.rvtCalls >= CONFIG.reviewTask.maxCalls) { stats.rvtLeft += groups.slice(i).reduce((n, g) => n + g.length, 0); return false; }
+      progress('出库复核任务 ' + (i + 1) + ' / ' + groups.length + ' 批');
+      const before = run.calls;
+      let res;
+      try {
+        res = await collectTasks((body) => call(CONFIG.task.apiPath, body), groups[i], win, null, CONFIG.task.reviewTypes, '出库复核任务', groups[i].length);
+      } catch (err) {
+        stats.rvtCalls += run.calls - before;
+        if (!err || err.code !== 'API' || err.verify) throw err;
+        state.lastError = { at: Date.now(), step: run.step, path: err.path, code: err.apiCode, text: err.detail, raw: err.raw, picks: groups[i] };
+        stats.rvtFail = err.detail;
+        return false;
+      }
+      stats.rvtCalls += run.calls - before;
+      stats.rvtMissing += res.missing;
+      const by = new Map(groups[i].map((no) => [no, []]));
+      res.tasks.forEach((t) => { const x = liteRv(t); if (by.has(x.pick)) by.get(x.pick).push(x); });
+      const at = Date.now();
+      by.forEach((list, no) => state.rvt.set(no, { at, tasks: list }));
+      rebuild();
+      render();
+    }
+    return true;
+  }
+
+  // 查这几张拣选单的出库复核任务的明细（数包裹量用）：只查有人领取、还没查过或者查完之后又有变化的任务，一个任务一个请求。
+  // 返回 false = 没查完（到了上限，或者接口报错）
+  async function queryDetails(pickNos, run, call, progress, stats, maxCalls) {
+    const todo = [];
+    pickNos.forEach((no) => {
+      const rec = state.rvt.get(no);
+      if (!rec) return;
+      rec.tasks.forEach((t) => {
+        if (!t.no || !t.s || cancelSt(t.st)) return;
+        const d = state.det.get(t.no);
+        if (d && d.sig === taskSig(t)) return;
+        todo.push({ pick: no, t });
+      });
+    });
+    let ok = true;
+    for (let i = 0; i < todo.length; i++) {
+      if (stats.detCalls >= maxCalls) { stats.detLeft += todo.length - i; ok = false; break; }
+      const x = todo[i];
+      progress('任务明细 ' + (i + 1) + ' / ' + todo.length + ' 个任务');
+      let res;
+      try {
+        res = await collectDetail((body) => call(CONFIG.detail.apiPath, body), x.t.no);
+      } catch (err) {
+        stats.detCalls++;
+        if (!err || err.code !== 'API' || err.verify) { saveDetStore(); throw err; }
+        state.lastError = { at: Date.now(), step: run.step, path: err.path, code: err.apiCode, text: err.detail, raw: err.raw, picks: [x.pick] };
+        stats.detFail = err.detail;
+        ok = false;
+        break;
+      }
+      stats.detCalls += res.calls;
+      stats.detDone++;
+      const sm = detailSummary(res.rows);
+      state.det.set(x.t.no, { pick: x.pick, sig: taskSig(x.t), orders: sm.orders, done: sm.done, lines: sm.lines, at: Date.now() });
+      if (i % 5 === 4) { rebuild(); render(); }
+    }
+    if (todo.length) saveDetStore();
+    rebuild();
+    render();
+    return ok;
+  }
+
   // 一次刷新：先出卡片，再补复核明细（查到一张更新一张）
   async function start() {
     if (state.run) return;
@@ -1494,6 +1771,13 @@
       const onBoard = new Set(state.board.cards.map((c) => c.pickNo).concat(state.board.done.map((x) => x.pickNo)));
       [state.due, state.pkg, state.agg, state.live, state.revAt, state.pkgErr].forEach((m) => Array.from(m.keys()).forEach((no) => { if (!onBoard.has(no)) m.delete(no); }));
       Array.from(state.expanded).forEach((no) => { if (!onBoard.has(no)) state.expanded.delete(no); });
+      // 出库复核任务只给还显示着的拣选单记
+      const showing = new Set(state.board.cards.map((c) => c.pickNo));
+      Array.from(state.rvt.keys()).forEach((no) => { if (!showing.has(no)) state.rvt.delete(no); });
+      // 任务明细也一样：拣选单不显示了，它的任务明细就不用记了
+      let detDropped = false;
+      Array.from(state.det.keys()).forEach((no) => { if (!showing.has(state.det.get(no).pick)) { state.det.delete(no); detDropped = true; } });
+      if (detDropped) saveDetStore();
       rebuild();
       render();
       loaded = true;
@@ -1501,7 +1785,7 @@
       const errTtl = CONFIG.errorRetryMinutes * 60000;
       const erredLately = (no) => { const e = state.pkgErr.get(no); return !!e && Date.now() - e.at < errTtl; };
       const paused = () => { const p = state.pkgPause; if (p && Date.now() >= p.until) state.pkgPause = null; return state.pkgPause; };
-      const stats = { pkgCalls: 0, pkgDone: 0, pkgLeft: 0, pkgPartial: 0, revCalls: 0, revLeft: 0, revMissing: 0, revFail: '' };
+      const stats = { pkgCalls: 0, pkgDone: 0, pkgLeft: 0, pkgPartial: 0, revCalls: 0, revLeft: 0, revMissing: 0, revFail: '', rvtCalls: 0, rvtLeft: 0, rvtMissing: 0, rvtFail: '', detCalls: 0, detDone: 0, detLeft: 0, detFail: '' };
       const pkgFail = { picks: [], text: '', streak: 0, skipped: 0, verify: false };
 
       if (state.prefs.showRev) {
@@ -1560,12 +1844,24 @@
         }
         rebuild();
         render();
+        // ③ 出库复核任务：看板上还显示着的每张拣选单都查（已经判成复核完、不显示的不查），用来算每个复核员的用时和总人时
+        const showingNow = state.board.cards.map((c) => c.pickNo);
+        if (showingNow.length) await queryReviewTasks(showingNow, run, call, win, progress, stats);
+        rebuild();
+        render();
+        // ④ 任务明细（包裹量）：只给点过「查包裹量」的拣选单补查——它们的任务里新领取的、件数有变化的
+        const opted = new Set();
+        state.det.forEach((d) => opted.add(d.pick));
+        const optedNow = showingNow.filter((no) => opted.has(no));
+        if (optedNow.length) await queryDetails(optedNow, run, call, progress, stats, CONFIG.detail.maxCalls);
       }
 
       const b = state.board;
       const extra = [];
       if (stats.pkgCalls) extra.push(stats.pkgCalls + ' 个反查 ' + (stats.pkgDone + pkgFail.picks.length) + ' 张拣选单的出库单');
-      if (stats.revCalls) extra.push(stats.revCalls + ' 个查复核任务');
+      if (stats.revCalls) extra.push(stats.revCalls + ' 个按包裹查复核记录');
+      if (stats.rvtCalls) extra.push(stats.rvtCalls + ' 个查出库复核任务');
+      if (stats.detCalls) extra.push(stats.detCalls + ' 个补查任务明细');
       let msg = '刷新完成（' + fmtClock(data.asOf, data.tz) + '）：复核中的一单多拣选单 ' + b.total + ' 张、共 ' + b.orders + ' 单（待复核 ' + b.counts.waitreview + ' 张、复核中 ' +
         b.counts.reviewing + ' 张）' + (b.known ? '，查到复核明细的 ' + b.known + ' 张里已复核 ' + b.reviewed + ' / ' + b.reviewTotal + ' 单' : '') +
         '，发了 ' + run.calls + ' 个 WMS 请求' + (extra.length ? '（其中 ' + extra.join('、') + '）' : '') + '。';
@@ -1590,6 +1886,11 @@
       if (stats.revFail) notes.push('复核任务没查全，WMS 返回错误：' + stats.revFail + '；卡片上是已经查到的部分');
       if (stats.revLeft > 0 && !stats.revFail) notes.push('还有 ' + stats.revLeft + ' 个包裹的复核任务没查（一次最多 ' + CONFIG.review.maxCalls + ' 个请求），下次刷新接着查，也可以点卡片上的「待查」只查那一张');
       if (stats.revMissing > 0) notes.push('复核任务可能漏了 ' + stats.revMissing + ' 条，个别卡片的已复核数可能偏少');
+      if (stats.rvtFail) notes.push('出库复核任务没查全（复核用时出不来），WMS 返回错误：' + stats.rvtFail);
+      if (stats.rvtLeft > 0 && !stats.rvtFail) notes.push('还有 ' + stats.rvtLeft + ' 张拣选单的出库复核任务没查（一次最多 ' + CONFIG.reviewTask.maxCalls + ' 个请求），下次刷新接着查');
+      if (stats.rvtMissing > 0) notes.push('出库复核任务可能漏了 ' + stats.rvtMissing + ' 条，个别卡片的复核用时可能偏少');
+      if (stats.detFail) notes.push('任务明细没查全（个别复核员的包裹量是旧的），WMS 返回错误：' + stats.detFail);
+      if (stats.detLeft > 0 && !stats.detFail) notes.push('还有 ' + stats.detLeft + ' 个任务的明细没补查（一次刷新最多 ' + CONFIG.detail.maxCalls + ' 个请求），下次刷新接着查');
       if (data.pickTruncated) notes.push('拣选单太多，只拉了前 ' + (CONFIG.pick.maxPages * CONFIG.pick.pageSize) + ' 张');
       if (b.gone.length) notes.push('接口另外带回了 ' + b.gone.length + ' 张不在看板范围里的拣选单（' + b.gone.slice(0, 3).map((g) => g.pickNo + ' ' + g.statusText).join('、') + '），没有显示');
       if (notes.length) msg += '\n注意：' + notes.join('；') + '。';
@@ -1639,14 +1940,19 @@
         rebuild();
         render();
       }
-      const stats = { revCalls: 0, revLeft: 0, revMissing: 0, revFail: '' };
+      const stats = { revCalls: 0, revLeft: 0, revMissing: 0, revFail: '', rvtCalls: 0, rvtLeft: 0, rvtMissing: 0, rvtFail: '' };
       if (state.prefs.showRev) {
-        await queryLeft([pickNo], run, call, taskWindow(state.data.tz, Math.floor(Date.now() / 1000)), progress, stats, pickNo + ' 的复核任务');
+        const win = taskWindow(state.data.tz, Math.floor(Date.now() / 1000));
+        await queryLeft([pickNo], run, call, win, progress, stats, pickNo + ' 的复核任务');
+        rebuild();
+        // 还显示着的话，把它的出库复核任务（复核用时）也重查一遍
+        if (state.board.cards.some((c) => c.pickNo === pickNo)) await queryReviewTasks([pickNo], run, call, win, progress, stats);
       }
       rebuild();
       const finished = state.board.done.some((x) => x.pickNo === pickNo);
-      setStatus(stats.revFail ? 'warn' : 'ok', '已' + (fresh ? '重查 ' : '查 ') + pickNo + '（只查了这一张，发了 ' + run.calls + ' 个 WMS 请求）' +
+      setStatus(stats.revFail || stats.rvtFail ? 'warn' : 'ok', '已' + (fresh ? '重查 ' : '查 ') + pickNo + '（只查了这一张，发了 ' + run.calls + ' 个 WMS 请求）' +
         (complete ? '' : '，出库单没拉全，单数可能偏少') + (stats.revFail ? '，复核任务没查全，WMS 返回错误：' + stats.revFail : '') +
+        (stats.rvtFail ? '，出库复核任务没查到，WMS 返回错误：' + stats.rvtFail : '') +
         (stats.revMissing > 0 ? '，复核任务可能漏了 ' + stats.revMissing + ' 条' : '') +
         (finished ? '。这一张每一单都已复核或已取消，当作复核完成，不再显示' : '') + '。其他卡片没动，要更新点「刷新」。');
     } catch (err) {
@@ -1660,6 +1966,43 @@
         errorText(err) + (cancelled ? '' : '\n出错的那一步：' + run.step + '。这张卡片上原来的数没动。'));
     } finally {
       saveStores();
+      state.run = null;
+      setRunning(false);
+      scheduleAuto();
+      if (state.board) { rebuild(); render(); }
+    }
+  }
+
+  // 卡片上点「查包裹量」：只查这一张拣选单。先把它的出库复核任务重查一遍（1 个请求，拿到最新的任务和件数），
+  // 再一个任务一个请求查明细，数出每个任务里复核完了几张出库单。查过的记住；没查成的不影响已经查到的
+  async function loadDetails(pickNo) {
+    if (state.run || !state.data || !state.board) return; // 正在刷新时不插队
+    if (!state.board.cards.some((c) => c.pickNo === pickNo)) return;
+    const run = { cancelled: false, calls: 0, step: '查 ' + pickNo + ' 的包裹量' };
+    state.run = run;
+    setRunning(true);
+    if (state.autoTimer) { clearTimeout(state.autoTimer); state.autoTimer = null; state.nextAuto = 0; }
+    const progress = (text) => { run.step = text; setStatus('loading', '查询中：' + pickNo + ' ' + text + '（已发 ' + run.calls + ' 个请求）'); };
+    progress('的出库复核任务');
+    try {
+      const call = caller(run);
+      const stats = { rvtCalls: 0, rvtLeft: 0, rvtMissing: 0, rvtFail: '', detCalls: 0, detDone: 0, detLeft: 0, detFail: '' };
+      await queryReviewTasks([pickNo], run, call, taskWindow(state.data.tz, Math.floor(Date.now() / 1000)), progress, stats);
+      if (stats.rvtFail) throw Object.assign(fail('API', stats.rvtFail), { soft: true });
+      await queryDetails([pickNo], run, call, progress, stats, CONFIG.detail.clickMaxCalls);
+      const c = state.board.cards.find((x) => x.pickNo === pickNo);
+      const t = c && c.time;
+      setStatus(stats.detFail || stats.detLeft ? 'warn' : 'ok', '已查 ' + pickNo + ' 的包裹量（只查了这一张，发了 ' + run.calls + ' 个 WMS 请求，其中 ' + stats.detCalls + ' 个查任务明细）' +
+        (t ? '：有人领取的 ' + t.claimed + ' 个任务里查了 ' + t.detTasks + ' 个，共 ' + t.orders + ' 张出库单、复核完 ' + t.ordersDone + ' 张' : '') +
+        (stats.detFail ? '。没查全，WMS 返回错误：' + stats.detFail : '') +
+        (stats.detLeft ? '。还有 ' + stats.detLeft + ' 个任务没查（一次最多 ' + CONFIG.detail.clickMaxCalls + ' 个请求），再点一次接着查' : '') + '。');
+    } catch (err) {
+      const cancelled = err && err.code === 'CANCELLED';
+      if (err && err.code === 'API' && !err.soft) state.lastError = { at: Date.now(), step: run.step, path: err.path, code: err.apiCode, text: err.detail, raw: err.raw, picks: [pickNo] };
+      if (err && err.verify) state.autoHold = true;
+      setStatus(cancelled ? 'idle' : 'err', errorText(err) + (cancelled ? '已经查到的任务记住了，再点「查包裹量」接着查。' : '\n出错的那一步：' + run.step + '。已经查到的任务记住了。'));
+    } finally {
+      saveDetStore();
       state.run = null;
       setRunning(false);
       scheduleAuto();
@@ -1698,7 +2041,7 @@
   // 主要给调试和模拟页用
   PAGE.__ttpMultiReview = {
     version: VERSION,
-    open, close, refresh: start, lookupOne,
+    open, close, refresh: start, lookupOne, loadDetails,
     getBoard: () => state.board,
     getData: () => state.data,
     getLastError: () => state.lastError, // 最近一次 WMS 报错：哪一步、哪个接口、编码、原话和原始返回
