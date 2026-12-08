@@ -7,7 +7,7 @@ TT Tampermonkey scripts
 | --- | --- | --- |
 | 合流看板 | 在 TTP WMS 页面里看普通拣选单走到哪一步：待拣选（WMS 里的已创建 / 待拣选 / 已分配，卡片上标出是哪一种）、拣选中、已拣选、合流中、合流完成、待播种、播种中 | [点这里安装](https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-merge-board.user.js) |
 | 一单一看板 | 在 TTP WMS 页面里看单品单件（一单一）拣选单的拣货和复核进度：待拣选、拣选中、已拣选、复核中；卡片上写共多少单、各应出库日期多少单、已拣多少单，复核中的写已复核多少单、每个复核员复核了多少、第一个到最后一个包裹用了多久；可以按应出库日期筛选，每种状态的卡片可以收起 | [点这里安装](https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-single-board.user.js) |
-| 一单多复核看板 | 在 TTP WMS 页面里看一单多拣选单的复核进度：WMS 里「复核中」的拣选单一张一张卡片，分待复核（还没有包裹开始复核）和复核中；卡片上写共多少单、各应出库日期多少单、已复核多少单、还剩哪些没复核（不多时直接列出容器号）、每个复核员复核了多少、第一个到最后一个包裹用了多久；可以按应出库日期筛选，每种状态的卡片可以收起 | [点这里安装](https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-multi-review-board.user.js) |
+| 一单多复核看板 | 在 TTP WMS 页面里看一单多拣选单的复核进度：WMS 里「复核中」的拣选单一张一张卡片，分待复核（还没有包裹开始复核）和复核中；卡片上写共多少单、已复核多少单、还剩哪些没复核（不多时直接列出容器号）、没复核的单各应出库日期多少单、每个复核员复核了多少、第一个到最后一个包裹用了多久；可以按应出库日期筛选（数的是还没复核的单），每种状态的卡片可以收起 | [点这里安装](https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-multi-review-board.user.js) |
 | 一周积压明细 | 列出过去一周还没出库的出库单挂在哪些拣选单上、各应出库日期积压多少单，标出正在播种的拣选单；再勾选拣选单查任务进度和合流库位 | [点这里安装](https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-backlog.user.js) |
 | 拣选容器标签打印 | 扫拣选容器号，打一张 4×6 标签：人播 / 机播、拣选单号、拣选完成日期；还在等合流的印「待合流」和合流库位 | [点这里安装](https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-pick-label.user.js) |
 | 扫面单补拣 | 连续扫面单，按面单对应出库单的货品和数量推荐补拣储位，确认后按库区、储位合并导出 Excel 拣选单 | [点这里安装](https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-repick.user.js) |
@@ -38,4 +38,6 @@ TT Tampermonkey scripts
 - 一单多复核看板第一次打开要查的比较多：一张拣选单要反查一次出库单（交易发货单接口，1～2 个请求），再按包裹查复核任务（100 个包裹 1 个请求，一张四五百单的拣选单要 5 个左右），复核中的拣选单多的时候要两三分钟。查到的会记住：复核完的包裹不再查，之后每次刷新只查还没复核完的。一次刷新没查完的，再点刷新接着查，或者点卡片上蓝色的「待查」只查那一张。
 - 一单多复核看板不需要看复核明细时，把「查复核明细」的勾去掉，就只拉拣选单列表（卡片上只有单数和开始复核的时间）。
 - 一单多复核看板只显示最近 7 天内建的拣选单，更早还停在复核中的老单不显示（右上角写着有几张）；复核完的拣选单会自己从看板上消失。
+- 一单多复核看板里，名下每一单都已复核或已取消的拣选单当作复核完成，不显示（WMS 里它们常常还挂着「复核中」）；右上角写着有几张，鼠标停上去能看到是哪几张。这要先查过这张拣选单才能判断，所以它第一次会出现一下，查完就消失，之后不再查它。
+- 一单多复核看板上的应出库日期（第二行的标签、卡片上「未复核」那一行）数的都是还没复核的单：复核完的、已取消的不算，某一天的单都复核完了这一天就不再出现。
 - 脚本用的是你自己在 WMS 里的登录，不保存账号密码。合流看板和积压明细为了查自动播种的状态，会把 RCS 的登录信息存在你自己浏览器的油猴里，只发回 RCS，不发到别处。
