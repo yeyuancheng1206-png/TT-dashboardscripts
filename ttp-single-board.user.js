@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTP WMS 一单一看板
 // @namespace    yqn.ttp.singleboard
-// @version      0.2.1
+// @version      0.2.2
 // @description  在 TikTok WMS 页面内看单品单件（一单一）拣选单的拣货和复核进度：一张拣选单一张卡片，写共多少单；还没拣完的写已拣多少单；复核中的写已复核多少单、每个复核员复核了多少、第一个到最后一个包裹用了多久；带各应出库日期的出库单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-single-board.user.js
@@ -778,6 +778,9 @@
     '.pg .rest { margin-left: auto; color: #4e5969; }',
     '.pb { height: 8px; border-radius: 4px; background: rgba(0,0,0,0.08); overflow: hidden; }',
     '.pb > i { display: block; height: 100%; background: var(--c); border-radius: 4px; }',
+    // 能点的「待查」：点一下只查这一张
+    '.ask { color: #165dff; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }',
+    '.ask:hover { color: #0e42d2; }',
     '.relook { margin-left: 8px; color: #86909c; font-size: 11px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }',
     '.relook:hover { color: #1d2129; }',
     // 复核员一行一个，四列对齐：复核员 / 复核单数 / 第一个 → 最后一个 / 时长
@@ -961,10 +964,21 @@
 
   function relookEl(at, tz, pickNo) {
     const again = el('span', 'relook', '重查');
-    again.title = '这张拣选单的出库单是 ' + fmtTime(Math.floor(at / 1000), tz) + ' 查的，查到后不再自动重查。点一下把这张单的出库单重新查一遍' +
-      '（应出库日期、包裹清单、复核任务都跟着更新；之后新取消的出库单会从数里扣掉）';
-    again.addEventListener('click', (ev) => { ev.stopPropagation(); recheck(pickNo); });
+    again.title = '这张拣选单的出库单是 ' + fmtTime(Math.floor(at / 1000), tz) + ' 查的，查到后不再自动重查。点一下只把这一张的出库单重新查一遍' +
+      '（应出库日期、包裹清单、复核任务都跟着更新；之后新取消的出库单会从数里扣掉），不整个刷新';
+    again.addEventListener('click', (ev) => { ev.stopPropagation(); lookupOne(pickNo, true); });
     return again;
+  }
+
+  // 「待查 / 没查到」这几个字做成能点的：点一下只查这一张拣选单，不用等整个刷新（用户 2026-12-08 要的）。
+  // e：这一张现在为什么没查到（滑块验证 / 报错），没有就是单纯还没轮到
+  function askEl(text, e, pickNo) {
+    const x = el('span', 'ask', text);
+    x.title = (e ? (e.verify ? verifyText(e.text) : 'WMS 返回错误：' + e.text) + '\n\n' : '') +
+      '点一下只查这一张拣选单（反查出库单 1 个请求，超过 500 单的 2 个；复核中的再查它的复核任务），不整个刷新。' +
+      (e && e.verify ? '请先在 WMS 里做完滑块验证再点。' : '') + '正在刷新的时候点了不起作用，等这一轮查完再点';
+    x.addEventListener('click', (ev) => { ev.stopPropagation(); lookupOne(pickNo, false); });
+    return x;
   }
 
   // 卡片上「应出库」那一行：一个日期一个小格，写这一天应出库的有多少单。过了应出库日期的标红，今天的加深
@@ -974,9 +988,7 @@
     const d = c.due;
     if (!d) {
       const e = state.prefs.showDue ? lookupTrouble(c.pickNo) : null;
-      const x = el('span', 'muted', e ? (e.verify ? '没查（WMS 要求滑块验证）' : '没查到（WMS 报错）') : (state.prefs.showDue ? '待查' : '没查（上面勾「查应出库日期」）'));
-      if (e) x.title = e.verify ? verifyText(e.text) : 'WMS 返回错误：' + e.text;
-      row.append(x);
+      row.append(askEl(e ? (e.verify ? '没查（WMS 要求滑块验证）' : '没查到（WMS 报错）') : (state.prefs.showDue ? '待查' : '没查'), e, c.pickNo));
       return row;
     }
     d.days.forEach((x) => {
@@ -1018,9 +1030,9 @@
     if (!r) {
       const e = state.prefs.showRev ? lookupTrouble(c.pickNo) : null;
       const line = el('div', 'line');
-      const x = el('span', 'muted', '复核明细' + (e ? (e.verify ? '没查（WMS 要求滑块验证）' : '没查到（WMS 报错）') : (state.prefs.showRev ? '待查' : '没查（上面勾「查复核明细」）')));
-      if (e) x.title = e.verify ? verifyText(e.text) : 'WMS 返回错误：' + e.text;
-      line.append(x);
+      // 勾了「查复核明细」的，这几个字能点：只查这一张；没勾的不查复核任务，点了也没用，就只是说明
+      if (state.prefs.showRev) line.append(el('span', 'muted', '复核明细 '), askEl(e ? (e.verify ? '没查（WMS 要求滑块验证）' : '没查到（WMS 报错）') : '待查', e, c.pickNo));
+      else line.append(el('span', 'muted', '复核明细没查（上面勾「查复核明细」）'));
       frag.append(line);
       return frag;
     }
@@ -1463,14 +1475,69 @@
     }
   }
 
-  // 卡片上的「重查」：把这一张拣选单反查出库单的结果（应出库日期、包裹清单）和复核任务都丢掉，重新刷新一次
-  function recheck(pickNo) {
-    if (state.run) return; // 正在刷新时不插队
-    [state.due, state.pkg, state.rev, state.live, state.revAt, state.pkgErr].forEach((m) => m.delete(pickNo));
-    // 人点了重查 = 想马上再试：之前因为连着报错停下的，顺便解除（要求滑块验证的不解除，那个要人先去做验证、再重新勾选）
-    if (state.pkgPause && !state.pkgPause.verify) state.pkgPause = null;
-    saveStores();
-    start();
+  // 只查一张拣选单，不整个刷新：卡片上点「待查」（还没轮到 / 之前没查到）或「重查」（查过了想更新）都走这里。
+  // 反查它名下的出库单（应出库日期 + 包裹清单）；它在复核中、又勾了「查复核明细」的话，再把它的复核任务查一遍。
+  // fresh = 重查：这一张已经记住的复核任务也丢掉重查。没查成时卡片上原来的数不动
+  async function lookupOne(pickNo, fresh) {
+    if (state.run || !state.data || !state.board) return; // 正在刷新时不插队
+    const card = state.board.cards.find((c) => c.pickNo === pickNo);
+    if (!card) return;
+    const run = { cancelled: false, calls: 0, step: (fresh ? '重查 ' : '查 ') + pickNo + ' 的出库单' };
+    state.run = run;
+    setRunning(true);
+    if (state.autoTimer) { clearTimeout(state.autoTimer); state.autoTimer = null; state.nextAuto = 0; }
+    const progress = (text) => { run.step = text; setStatus('loading', '查询中：' + text + '（已发 ' + run.calls + ' 个请求）'); };
+    progress(run.step);
+    try {
+      const call = caller(run);
+      const res = await collectOrders((body) => call(CONFIG.pkg.apiPath, body, { 'agw-js-conv': 'str' }), pickNo);
+      const at = Date.now();
+      const codes = cancelStatusCodes();
+      state.due.set(pickNo, Object.assign(dueSummary(res.list, state.data.tz, codes), { at }));
+      state.pkg.set(pickNo, Object.assign(pkgList(res.list, codes), { at }));
+      state.pkgErr.delete(pickNo);
+      // 这个接口能查了：之前因为滑块验证 / 连着报错停下的，顺便解除
+      state.pkgPause = null;
+      if (fresh) [state.rev, state.live, state.revAt].forEach((m) => m.delete(pickNo));
+      rebuild();
+      render();
+      let missing = 0;
+      if (card.status === 'reviewing' && state.prefs.showRev) {
+        const done = state.rev.get(pickNo);
+        const need = state.pkg.get(pickNo).pkgs.filter((pkg) => !(done && done.has(pkg)));
+        const owner = new Map(need.map((pkg) => [pkg, pickNo]));
+        const size = Math.max(1, CONFIG.task.pkgBatch);
+        const win = taskWindow(state.data.tz, Math.floor(Date.now() / 1000));
+        for (let i = 0; i < need.length; i += size) {
+          progress(pickNo + ' 的复核任务 ' + (Math.floor(i / size) + 1) + ' / ' + Math.ceil(need.length / size) + ' 批');
+          const chunk = need.slice(i, i + size);
+          const r = await collectTasks((body) => call(CONFIG.task.apiPath, body), chunk, win, null, CONFIG.task.recheckTypes, '复核任务', size);
+          missing += r.missing;
+          applyRecheck(chunk, r.tasks, owner);
+          rebuild();
+          render();
+        }
+        state.revAt.set(pickNo, Date.now());
+        rebuild();
+      }
+      setStatus('ok', '已' + (fresh ? '重查 ' : '查 ') + pickNo + '（只查了这一张，发了 ' + run.calls + ' 个 WMS 请求）' +
+        (res.complete ? '' : '，出库单没拉全，单数可能偏少') + (missing > 0 ? '，复核任务可能漏了 ' + missing + ' 条' : '') + '。其他卡片没动，要更新点「刷新」。');
+    } catch (err) {
+      const cancelled = err && err.code === 'CANCELLED';
+      if (err && err.code === 'API') {
+        state.lastError = { at: Date.now(), step: run.step, path: err.path, code: err.apiCode, text: err.detail, raw: err.raw, picks: [pickNo] };
+        if (err.verify) state.pkgPause = { until: Infinity, text: err.detail, verify: true };
+        else state.pkgErr.set(pickNo, { at: Date.now(), text: err.detail });
+      }
+      setStatus(cancelled ? 'idle' : 'err', err && err.verify ? verifyText(err.detail) + '。' :
+        errorText(err) + (cancelled ? '' : '\n出错的那一步：' + run.step + '。这张卡片上原来的数没动。'));
+    } finally {
+      saveStores();
+      state.run = null;
+      setRunning(false);
+      scheduleAuto();
+      if (state.board) { rebuild(); render(); }
+    }
   }
 
   function open() {
