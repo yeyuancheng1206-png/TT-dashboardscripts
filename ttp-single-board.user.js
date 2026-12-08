@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TTP WMS 一单一看板
 // @namespace    yqn.ttp.singleboard
-// @version      0.1.2
-// @description  在 TikTok WMS 页面内看单品单件（一单一）拣选单的拣货和复核进度：一张拣选单一张卡片，写共多少单；还没拣完的写已拣多少单；复核中的写已复核多少单、每个复核员复核了多少、第一个到最后一个包裹用了多久
+// @version      0.2.1
+// @description  在 TikTok WMS 页面内看单品单件（一单一）拣选单的拣货和复核进度：一张拣选单一张卡片，写共多少单；还没拣完的写已拣多少单；复核中的写已复核多少单、每个复核员复核了多少、第一个到最后一个包裹用了多久；带各应出库日期的出库单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-single-board.user.js
 // @downloadURL  https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-single-board.user.js
@@ -53,8 +53,12 @@
       maxRepairCalls: 12, // 每批补漏最多再查几次
     },
     pkg: {
-      // 交易发货单列表：按拣选单号反查名下的出库单，拿每张出库单的包裹号（pkg_no）。只有复核中的拣选单才查。
-      // 这个接口自动请求多了 WMS 会要求滑块验证（见下面的 verifyCodes），所以一张拣选单只查一次，结果记在油猴存储里
+      // 交易发货单列表：按拣选单号反查名下的出库单。查一次两样都有了：各应出库日期有多少单（最晚出库时间在仓库时区的日历日，
+      // 已取消的不数）、每张出库单的包裹号（pkg_no，复核中的拣选单靠它查复核任务）。
+      // 这个接口自动请求多了 WMS 会要求滑块验证（见下面的 verifyCodes），所以一张拣选单只查一次，结果记在油猴存储里；
+      // 之后新取消的出库单不会自己扣掉，想更新某一张，点卡片上的「重查」
+      // 反查下来一张出库单都没有的（可能只是出库单还没挂上）：隔这么久再查一次
+      emptyRecheckMinutes: 60,
       apiPath: '/api/v1/supply_chain_wms/pc/outbound/list_consignment_outbound_order',
       pageSize: 500, // 这个接口每页最多 500
       maxPages: 20, // 接口只能翻到第 1 万条
@@ -205,6 +209,34 @@
     return { pkgs, cancelled, noPkg, rows: (orders || []).length };
   }
 
+  // 一张拣选单名下的出库单 → 各应出库日期有多少张（已取消的不数，单独记个数）。
+  // 应出库时间 = 出库单的最晚出库时间 latest_ob_time（用户 2026-12-01 定的），按仓库时区的日历日数
+  function dueSummary(orders, tz, cancelCodes) {
+    const days = new Map();
+    let total = 0;
+    let cancelled = 0;
+    let noDate = 0;
+    (orders || []).forEach((o) => {
+      if (isCancelled(o, cancelCodes)) { cancelled++; return; }
+      total++;
+      const k = dayKey(o.latest_ob_time, tz);
+      if (!k) { noDate++; return; }
+      days.set(k, (days.get(k) || 0) + 1);
+    });
+    return {
+      days: Array.from(days.entries()).sort((a, b) => (a[0] < b[0] ? -1 : 1)).map((e) => ({ day: e[0], n: e[1] })),
+      total, cancelled, noDate,
+      rows: (orders || []).length, // 接口返回了多少张出库单（含已取消的）
+    };
+  }
+
+  // 一张卡片上有哪些应出库日期（已取消的出库单不算）。一个都没有 = 还没查 / 没查到 / 出库单全取消了或没有应出库时间，归到「未查到」
+  const DUE_NONE = 'none';
+  function dueKeys(c) {
+    const days = c.due && c.due.days ? c.due.days.map((x) => x.day) : [];
+    return days.length ? days : [DUE_NONE];
+  }
+
   // 复核任务只留用得上的几项：包裹号、复核员、状态、开始时间（领取时间差不多就是开始）、完成时间
   const lite = (t) => ({
     pkg: String(t.releated_order_no || ''), op: String(t.operator || '').trim(), st: num(t.status),
@@ -268,7 +300,7 @@
     };
   }
 
-  // ctx：{ pkg: 包裹清单, done, live, revAt }，只有复核中的拣选单才有
+  // ctx：{ due: 各应出库日期的出库单数, pkg: 包裹清单, done, live, revAt }；后四个只有复核中的拣选单才用得上
   function buildCard(p, tasks, nowSec, tz, ctx) {
     const pickStatus = num(p.pick_order_status);
     const status = SHOWN[pickStatus];
@@ -330,12 +362,14 @@
       pickStart, pickEnd, pickSec,
       reviewStart,
       review,
+      // 各应出库日期的出库单数：{ days: [{ day, n }], total, cancelled, noDate, rows, at }，还没查到时是 null
+      due: (ctx && ctx.due) || null,
       since,
       waited: since ? Math.max(0, nowSec - since) : 0,
     };
   }
 
-  // picks：拣选单列表的原始记录；tasks：拣选任务；maps：{ pkg, rev, live, revAt }，都是「拣选单号 → …」
+  // picks：拣选单列表的原始记录；tasks：拣选任务；maps：{ due, pkg, rev, live, revAt }，都是「拣选单号 → …」
   function buildBoard(picks, tasks, nowSec, tz, maps) {
     const m = maps || {};
     const byPick = new Map();
@@ -354,7 +388,7 @@
       const created = num(p.create_time);
       if (cut && created && created < cut) { old.push({ pickNo: no, statusText: PICK_STATUS[st], created, orders: num(p.outbound_order_num) }); return; }
       const get = (map) => (map && map.get ? map.get(no) : undefined);
-      cards.push(buildCard(p, byPick.get(no) || [], nowSec, tz, { pkg: get(m.pkg), done: get(m.rev), live: get(m.live), revAt: get(m.revAt) }));
+      cards.push(buildCard(p, byPick.get(no) || [], nowSec, tz, { due: get(m.due), pkg: get(m.pkg), done: get(m.rev), live: get(m.live), revAt: get(m.revAt) }));
     });
     // 同一状态里等得最久的排前面，没有时间的排最后
     cards.sort((a, b) => STATUS_BY[a.status].order - STATUS_BY[b.status].order ||
@@ -366,9 +400,10 @@
     return { cards, old, gone, counts, orderSum, total: cards.length, orders: cards.reduce((n, c) => n + c.orders, 0), nowSec, tz };
   }
 
-  // 卡片过不过筛选：状态（没选 = 全部）、搜索（拣选单号 / 容器号 / 拣选员 / 复核员）
+  // 卡片过不过筛选：状态（没选 = 全部）、应出库日期（没选 = 全部；选了几个就看包含其中任意一个的）、搜索（拣选单号 / 容器号 / 拣选员 / 复核员）
   function cardVisible(c, f) {
     if (f.status && f.status.size && !f.status.has(c.status)) return false;
+    if (f.due && f.due.size && !dueKeys(c).some((k) => f.due.has(k))) return false;
     const q = String(f.q || '').trim().toLowerCase();
     if (!q) return true;
     const has = (v) => String(v).toLowerCase().indexOf(q) >= 0;
@@ -484,7 +519,7 @@
 
   if (!IN_PAGE) {
     module.exports = { CONFIG, STATUS, SHOWN, PICK_STATUS, buildBoard, buildCard, cardVisible, collectPicks, collectTasks, collectOrders,
-      pkgList, bestByPkg, reviewSummary, isCancelled, lite, dayKey, taskWindow, fmtTime, fmtShort, durText, tieTimes };
+      pkgList, dueSummary, dueKeys, DUE_NONE, bestByPkg, reviewSummary, isCancelled, lite, dayKey, taskWindow, fmtTime, fmtShort, durText, tieTimes };
     return;
   }
 
@@ -688,10 +723,29 @@
     '.chip:hover { border-color: var(--c, #4e5969); }',
     '.chip.on { border-color: var(--c, #1d2129); background: var(--bg, #e5e6eb); box-shadow: inset 0 0 0 1px var(--c, #1d2129); }',
     '.chip.zero { opacity: 0.5; }',
+    '.chip.dc { padding: 4px 12px; }',
+    '.chip .u { font-size: 12px; opacity: 0.75; }',
+    '.chip.late { --c: #c9190c; --bg: #fff1f0; border-color: #f3b0a9; color: #c9190c; }',
+    '.chip.today { --c: #1d2129; border-color: #4e5969; }',
+    '.bar .vsep { width: 1px; height: 18px; background: #d5d9df; }',
+    // 各应出库日期的出库单数：已经过了的日期标红，今天的加深
+    '.due { display: flex; flex-wrap: wrap; gap: 5px 6px; align-items: center; font-size: 12px; }',
+    '.due .lab { color: #4e5969; margin-right: 2px; }',
+    '.dd { padding: 2px 8px; border-radius: 6px; background: #fff; border: 1px solid #d5d9df; font-variant-numeric: tabular-nums; white-space: nowrap; }',
+    '.dd b { font-size: 14px; }',
+    '.dd.late { background: #fff1f0; border-color: #f3b0a9; color: #c9190c; }',
+    '.dd.today { border-color: #4e5969; }',
+    '.due .relook { margin-left: auto; }',
     '.sec { display: flex; flex-direction: column; gap: 10px; }',
     '.sh { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; padding-top: 4px; }',
     '.sh .cnt { font-variant-numeric: tabular-nums; }',
     '.sh .d { font-size: 12px; color: #86909c; font-weight: 400; margin-left: 6px; }',
+    '.sh .fold { margin-left: auto; padding: 3px 12px; border: 1px solid #c9cdd4; border-radius: 999px; background: #fff; font-size: 12px; font-weight: 400;',
+    '  color: #4e5969; cursor: pointer; user-select: none; white-space: nowrap; }',
+    '.sh .fold:hover { border-color: var(--c); color: var(--c); }',
+    // 收起的那一行加一条底线，看得出下面是收着的
+    '.sec.folded .sh { padding-bottom: 8px; border-bottom: 1px dashed #c9cdd4; }',
+    '.sec.folded .sh .fold { border-color: var(--c); color: var(--c); }',
     '.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); gap: 12px; align-items: start; }',
     '.pc { background: var(--bg); border: 1px solid var(--bd); border-left: 6px solid var(--c); border-radius: 8px; padding: 10px 12px 12px;',
     '  display: flex; flex-direction: column; gap: 7px; min-width: 0; }',
@@ -759,56 +813,78 @@
   const readStore = (key) => { try { return (gm.get ? gm.get(key, '') : localStorage.getItem(key)) || ''; } catch (e) { return ''; } };
   const writeStore = (key, raw) => { try { if (gm.set) gm.set(key, raw); else localStorage.setItem(key, raw); } catch (e) { /* 存不了就算了 */ } };
 
-  // 记住的选项：自动刷新间隔、要不要查复核明细
+  // 记住的选项：自动刷新间隔、要不要查应出库日期、要不要查复核明细
   const PREFS_KEY = 'ttpSingleBoardPrefs';
   function loadPrefs() {
     let saved = {};
     try { saved = JSON.parse(readStore(PREFS_KEY) || '{}') || {}; } catch (e) { /* 存坏了就用默认 */ }
-    return { auto: CONFIG.autoMinutes.indexOf(num(saved.auto)) >= 0 ? num(saved.auto) : 0, showRev: saved.showRev !== false };
+    return { auto: CONFIG.autoMinutes.indexOf(num(saved.auto)) >= 0 ? num(saved.auto) : 0, showDue: saved.showDue !== false, showRev: saved.showRev !== false,
+      // 收起了哪几种状态的卡片（用户 2026-12-08 要的）：记住，刷新、下次打开都还是收着的
+      collapsed: Array.isArray(saved.collapsed) ? saved.collapsed.filter((k) => !!STATUS_BY[k]) : [] };
   }
   function savePrefs() { writeStore(PREFS_KEY, JSON.stringify(state.prefs)); }
 
-  // data：最近一次刷新拉回来的原始数据；board：按当前时间算好的卡片。下面几个都是「拣选单号 → …」，只记复核中的拣选单：
-  // pkg：包裹清单 { pkgs, cancelled, noPkg, rows, at }；rev：包裹号 → 已完成的复核任务（完成了就不会再变，不重查）；
-  // live：包裹号 → 还没完成的复核任务；revAt：复核任务最近一次查全的时间
+  // data：最近一次刷新拉回来的原始数据；board：按当前时间算好的卡片。下面几个都是「拣选单号 → …」：
+  // due：各应出库日期的出库单数 { days, total, cancelled, noDate, rows, at }；pkg：包裹清单 { pkgs, cancelled, noPkg, rows, at }
+  // ——这两样是同一次反查出库单得来的，看板上的拣选单都可能有；
+  // rev：包裹号 → 已完成的复核任务（完成了就不会再变，不重查）；live：包裹号 → 还没完成的复核任务；
+  // revAt：复核任务最近一次查全的时间——这三样只记复核中的拣选单
   const state = {
     run: null, data: null, board: null,
-    pkg: new Map(), rev: new Map(), live: new Map(), revAt: new Map(),
-    // 查包裹清单时报过错的拣选单：拣选单号 → { at, text }
+    due: new Map(), pkg: new Map(), rev: new Map(), live: new Map(), revAt: new Map(),
+    // 反查出库单时报过错的拣选单：拣选单号 → { at, text }
     pkgErr: new Map(), lastError: null,
     // 接口连着报错后暂停查询：{ until, text }；WMS 要求滑块验证时是 { until: Infinity, text, verify: true }，一直停到人重新勾选
     pkgPause: null,
-    filter: { status: new Set(), q: '' },
-    prefs: { auto: 0, showRev: true },
+    // due：选中的应出库日期（'2026-12-05' 这样的日期，或 DUE_NONE = 未查到），空 = 全部
+    filter: { status: new Set(), due: new Set(), q: '' },
+    prefs: { auto: 0, showDue: true, showRev: true, collapsed: [] },
     autoTimer: null, nextAuto: 0,
     // 拣选单 / 任务列表本身被要求滑块验证时，自动刷新先停下，等人手动点一次「刷新」
     autoHold: false,
   };
   state.prefs = loadPrefs();
 
-  // 包裹清单记在油猴存储里：一张拣选单只反查一次出库单，刷新页面也不重查。
-  // 不在复核中的拣选单每次刷新都会从 state.pkg 里清掉，所以这份记录不会越存越多
+  // 反查出库单的结果记在油猴存储里：一张拣选单只反查一次，刷新页面、隔天再开也不重查。
+  // 已经不在看板上的拣选单每次刷新都会清掉，所以这两份记录不会越存越多。
+  // 各应出库日期的单数很小，看板上的都记；包裹清单大（一张拣选单一两百个包裹号），只记复核中的——
+  // 所以刷新页面之后，一张之前查过的拣选单进了复核，会为包裹清单再反查一次
+  const DUE_KEY = 'ttpSingleBoardDue';
   const PKG_KEY = 'ttpSingleBoardPkgs';
-  function loadPkgStore() {
+  function loadStores() {
     let saved = {};
-    try { saved = JSON.parse(readStore(PKG_KEY) || '{}') || {}; } catch (e) { /* 读不到就当没记过 */ }
+    try { saved = JSON.parse(readStore(DUE_KEY) || '{}') || {}; } catch (e) { /* 读不到就当没记过 */ }
+    Object.keys(saved).forEach((no) => {
+      const d = saved[no] || {};
+      if (!num(d.at) || !(num(d.rows) > 0) || !Array.isArray(d.days)) return;
+      state.due.set(no, { days: d.days.filter((x) => x && x.day).map((x) => ({ day: String(x.day), n: num(x.n) })),
+        total: num(d.total), cancelled: num(d.cancelled), noDate: num(d.noDate), rows: num(d.rows), at: num(d.at) });
+    });
+    saved = {};
+    try { saved = JSON.parse(readStore(PKG_KEY) || '{}') || {}; } catch (e) { /* 同上 */ }
     Object.keys(saved).forEach((no) => {
       const d = saved[no] || {};
       if (!num(d.at) || !Array.isArray(d.pkgs)) return;
       state.pkg.set(no, { pkgs: d.pkgs.map(String), cancelled: num(d.cancelled), noPkg: num(d.noPkg), rows: num(d.rows), at: num(d.at) });
     });
   }
-  function savePkgStore() {
-    const out = {};
-    state.pkg.forEach((d, no) => { out[no] = d; });
-    writeStore(PKG_KEY, JSON.stringify(out));
+  function saveStores() {
+    const due = {};
+    state.due.forEach((d, no) => { if (d.rows > 0) due[no] = d; });
+    writeStore(DUE_KEY, JSON.stringify(due));
+    // 还没刷新过（不知道哪些在复核中）时原样留着，不动存储里的包裹清单
+    if (!state.board) return;
+    const reviewing = new Set(state.board.cards.filter((c) => c.status === 'reviewing').map((c) => c.pickNo));
+    const pkg = {};
+    state.pkg.forEach((d, no) => { if (reviewing.has(no)) pkg[no] = d; });
+    writeStore(PKG_KEY, JSON.stringify(pkg));
   }
-  loadPkgStore();
+  loadStores();
 
   // WMS 要求滑块验证时写给人看的话
   function verifyText(detail) {
-    return '复核明细没查：WMS 要求做滑块验证（' + detail + '）。脚本已经停查这一项，不会自动重试。请在 WMS 里打开「交易发货单」页面，' +
-      '手动拖完弹出的滑块、等页面正常出数据，再回看板把上面「查复核明细」的勾去掉再勾上，然后点刷新';
+    return '应出库日期和复核明细没查：WMS 要求做滑块验证（' + detail + '）。脚本已经停查这一项，不会自动重试。请在 WMS 里打开「交易发货单」页面，' +
+      '手动拖完弹出的滑块、等页面正常出数据，再回看板把上面「查应出库日期」或「查复核明细」的勾去掉再勾上，然后点刷新';
   }
 
   const tab = el('div', 'tab', '一单一看板');
@@ -844,13 +920,24 @@
   revBox.type = 'checkbox';
   revBox.checked = state.prefs.showRev;
   revLab.append(revBox, document.createTextNode('查复核明细'));
-  revLab.title = '勾上后，复核中的拣选单会多查两步：① 按拣选单反查名下的包裹（交易发货单接口，一张拣选单 1 个请求，查到后记住不再查）；' +
-    '② 按包裹查复核任务（100 个包裹 1 个请求，已经复核完的包裹记住不再查）。不勾就只看拣选进度和开始复核的时间';
+  revLab.title = '勾上后，复核中的拣选单会多查两步：① 按拣选单反查名下的出库单拿包裹号（交易发货单接口，一张拣选单 1 个请求，查到后记住不再查；' +
+    '查应出库日期时已经查过的不用再查）；② 按包裹查复核任务（100 个包裹 1 个请求，已经复核完的包裹记住不再查）。不勾就只看拣选进度和开始复核的时间';
+  const dueLab = el('label');
+  const dueBox = el('input');
+  dueBox.type = 'checkbox';
+  dueBox.checked = state.prefs.showDue;
+  dueLab.append(dueBox, document.createTextNode('查应出库日期'));
+  dueLab.title = '勾上后会反查每张拣选单名下的出库单（已取消的不数），按应出库日期数单数：一张拣选单 1 个请求（超过 500 单的 2 个），查到后记住不再查；' +
+    '想更新某一张，点卡片上「应出库」那一行末尾的「重查」。这个接口请求多了 WMS 会要求滑块验证，不需要看应出库日期时可以不勾';
   const shown = el('span', 'hint sp');
-  bar.append(chips, revLab, qInput, shown);
+  bar.append(chips, qInput, shown);
+  // 第二行：两个「查不查」的勾，后面是按应出库日期筛选的标签
+  const bar2 = el('div', 'bar');
+  const dueChips = el('div', 'bar');
+  bar2.append(dueLab, revLab, el('span', 'vsep'), dueChips);
   const content = el('div', '');
   content.style.cssText = 'display:flex;flex-direction:column;gap:18px;';
-  bd.append(st, bar, content);
+  bd.append(st, bar, bar2, content);
   ov.append(hd, bd);
   root.append(tab, ov);
 
@@ -862,7 +949,48 @@
   function rebuild() {
     const d = state.data;
     if (!d) { state.board = null; return; }
-    state.board = buildBoard(d.picks, d.tasks, Math.floor(Date.now() / 1000), d.tz, { pkg: state.pkg, rev: state.rev, live: state.live, revAt: state.revAt });
+    state.board = buildBoard(d.picks, d.tasks, Math.floor(Date.now() / 1000), d.tz,
+      { due: state.due, pkg: state.pkg, rev: state.rev, live: state.live, revAt: state.revAt });
+  }
+
+  // 反查出库单这一步现在是不是停着（滑块验证 / 连着报错），或者这一张报过错
+  function lookupTrouble(pickNo) {
+    const p = state.pkgPause && Date.now() < state.pkgPause.until ? state.pkgPause : null;
+    return (p && p.verify ? p : null) || state.pkgErr.get(pickNo) || p;
+  }
+
+  function relookEl(at, tz, pickNo) {
+    const again = el('span', 'relook', '重查');
+    again.title = '这张拣选单的出库单是 ' + fmtTime(Math.floor(at / 1000), tz) + ' 查的，查到后不再自动重查。点一下把这张单的出库单重新查一遍' +
+      '（应出库日期、包裹清单、复核任务都跟着更新；之后新取消的出库单会从数里扣掉）';
+    again.addEventListener('click', (ev) => { ev.stopPropagation(); recheck(pickNo); });
+    return again;
+  }
+
+  // 卡片上「应出库」那一行：一个日期一个小格，写这一天应出库的有多少单。过了应出库日期的标红，今天的加深
+  function dueEl(c, tz, today) {
+    const row = el('div', 'due');
+    row.append(el('span', 'lab', '应出库'));
+    const d = c.due;
+    if (!d) {
+      const e = state.prefs.showDue ? lookupTrouble(c.pickNo) : null;
+      const x = el('span', 'muted', e ? (e.verify ? '没查（WMS 要求滑块验证）' : '没查到（WMS 报错）') : (state.prefs.showDue ? '待查' : '没查（上面勾「查应出库日期」）'));
+      if (e) x.title = e.verify ? verifyText(e.text) : 'WMS 返回错误：' + e.text;
+      row.append(x);
+      return row;
+    }
+    d.days.forEach((x) => {
+      const late = x.day < today;
+      const cell = el('span', 'dd' + (late ? ' late' : (x.day === today ? ' today' : '')));
+      cell.append(document.createTextNode(x.day.slice(5) + ' '), el('b', '', String(x.n)), document.createTextNode(' 单'));
+      cell.title = x.day + ' 应出库 ' + x.n + ' 单' + (late ? '（已经过了应出库日期）' : (x.day === today ? '（今天）' : ''));
+      row.append(cell);
+    });
+    if (d.noDate) row.append(el('span', 'dd', '没有应出库时间 ' + d.noDate + ' 单'));
+    if (!d.total && !d.cancelled) row.append(el('span', 'muted', c.orders ? '没查到出库单（拣选单上写着 ' + c.orders + ' 单）' : '没有出库单'));
+    if (d.cancelled) row.append(el('span', 'muted', '另有已取消 ' + d.cancelled + ' 单不计'));
+    row.append(relookEl(d.at, tz, c.pickNo));
+    return row;
   }
 
   // 「已拣 / 已复核 X / N 单」那一行加一条进度条
@@ -888,8 +1016,7 @@
     const frag = document.createDocumentFragment();
     const r = c.review;
     if (!r) {
-      const p = state.prefs.showRev && state.pkgPause && Date.now() < state.pkgPause.until ? state.pkgPause : null;
-      const e = (p && p.verify ? p : null) || state.pkgErr.get(c.pickNo) || p;
+      const e = state.prefs.showRev ? lookupTrouble(c.pickNo) : null;
       const line = el('div', 'line');
       const x = el('span', 'muted', '复核明细' + (e ? (e.verify ? '没查（WMS 要求滑块验证）' : '没查到（WMS 报错）') : (state.prefs.showRev ? '待查' : '没查（上面勾「查复核明细」）')));
       if (e) x.title = e.verify ? verifyText(e.text) : 'WMS 返回错误：' + e.text;
@@ -900,12 +1027,8 @@
     const restParts = [];
     if (r.queried) restParts.push(r.left ? '还剩 ' + r.left + ' 单' : '都复核完了');
     else restParts.push('复核任务待查');
-    // 包裹清单只查一次，之后新取消的出库单不会自己扣掉：点「重查」只重查这一张
-    const again = el('span', 'relook', '重查');
-    again.title = '这张拣选单的包裹清单是 ' + fmtTime(Math.floor(r.at / 1000), tz) + ' 查的，查到后不再自动重查。点一下把这张单的包裹清单和复核任务都重新查一遍' +
-      '（之后新取消的出库单会从数里扣掉）';
-    again.addEventListener('click', (ev) => { ev.stopPropagation(); recheck(c.pickNo); });
-    frag.append(progressEl('已复核', r.reviewed, r.total, restParts.join(' · '), again));
+    // 出库单只查一次，之后新取消的不会自己扣掉。「重查」平时在「应出库」那一行末尾；那一行没有数据时放在这里
+    frag.append(progressEl('已复核', r.reviewed, r.total, restParts.join(' · '), c.due ? null : relookEl(r.at, tz, c.pickNo)));
 
     const span = el('div', 'line');
     if (r.first && r.last) {
@@ -919,7 +1042,8 @@
     frag.append(span);
 
     const notes = [];
-    if (r.cancelled) notes.push('另有已取消 ' + r.cancelled + ' 单不计');
+    // 已取消的单数「应出库」那一行已经写了，那一行没有数据时才在这里写
+    if (r.cancelled && !c.due) notes.push('另有已取消 ' + r.cancelled + ' 单不计');
     if (r.abnormal) notes.push('其中异常完成 ' + r.abnormal + ' 单');
     if (r.doing) notes.push('正在复核 ' + r.doing + ' 单');
     if (r.noTask) notes.push('有 ' + r.noTask + ' 个包裹没查到复核任务');
@@ -986,6 +1110,8 @@
       line.append(el('span', 'muted', c.sinceText + '时间未知'));
     }
     card.append(line);
+    // 应出库日期：勾了「查应出库日期」就一直有这一行；没勾但已经有数据（复核中的单为了包裹清单反查过）也显示
+    if (state.prefs.showDue || c.due) card.append(dueEl(c, tz, today));
 
     if (c.status === 'picking' || c.prePick) {
       card.append(progressEl('已拣', c.picked, c.orders, c.prePick ? '还没开始拣' : (c.orders > c.picked ? '还剩 ' + (c.orders - c.picked) + ' 单' : '')));
@@ -1026,9 +1152,55 @@
     });
   }
 
+  // 第二行的应出库日期标签：全部 / 未查到 / 查到的每个日期。数字是出库单数（不是拣选单张数，已取消的不计），可以多选
+  function renderDueChips() {
+    const b = state.board;
+    dueChips.textContent = '';
+    if (!b) return;
+    const f = state.filter.due;
+    const days = new Map(); // 日期 → { picks: 几张拣选单, orders: 共多少张出库单 }
+    let none = 0; // 卡片上没有任何应出库日期的拣选单张数
+    let noneOrders = 0; // 这些拣选单的出库单数：还没查的按拣选单上写的单数算，查过的按「没有应出库时间」的单数算
+    b.cards.forEach((c) => {
+      const list = c.due && c.due.days ? c.due.days : [];
+      if (!list.length) { none++; noneOrders += c.due ? num(c.due.noDate) : num(c.orders); return; }
+      list.forEach((x) => { const v = days.get(x.day) || { picks: 0, orders: 0 }; v.picks++; v.orders += x.n; days.set(x.day, v); });
+    });
+    let allOrders = noneOrders;
+    days.forEach((v) => { allOrders += v.orders; });
+    const numEl = (n) => { const s = el('span', 'n', String(n)); const u = el('span', 'u', ' 单'); const w = el('span', ''); w.append(s, u); return w; };
+    // 选中的日期刷新后已经没有拣选单了：去掉，免得卡在一个点不到的筛选上
+    Array.from(f).forEach((k) => { if (k !== DUE_NONE && !days.has(k)) f.delete(k); });
+    const toggle = (k) => { if (f.has(k)) f.delete(k); else f.add(k); render(); };
+    const today = dayKey(b.nowSec, b.tz);
+    dueChips.append(el('span', 'hint', '应出库日期'));
+    const all = el('span', 'chip dc' + (f.size ? '' : ' on'), '全部 ');
+    all.append(numEl(allOrders));
+    all.title = '不按应出库日期筛选。看板上 ' + b.total + ' 张拣选单，共 ' + allOrders + ' 张出库单（= 后面各标签的数加起来；已取消的不计）';
+    all.addEventListener('click', () => { f.clear(); render(); });
+    dueChips.append(all);
+    const miss = el('span', 'chip dc' + (f.has(DUE_NONE) ? ' on' : '') + (none ? '' : ' zero'), '未查到 ');
+    miss.append(numEl(noneOrders));
+    miss.title = '卡片上没有应出库日期的拣选单 ' + none + ' 张（还没查、没查到，或者出库单全取消了 / 没有应出库时间），共 ' + noneOrders +
+      ' 张出库单：还没查的按拣选单上写的单数算。点一下只看这些拣选单，可以多选';
+    miss.addEventListener('click', () => toggle(DUE_NONE));
+    dueChips.append(miss);
+    Array.from(days.keys()).sort().forEach((day) => {
+      const v = days.get(day);
+      const late = day < today;
+      const chip = el('span', 'chip dc' + (late ? ' late' : (day === today ? ' today' : '')) + (f.has(day) ? ' on' : ''), day.slice(5) + ' ');
+      chip.append(numEl(v.orders));
+      chip.title = day + (late ? '（已经过了应出库日期）' : (day === today ? '（今天）' : '')) + ' 应出库：' + v.orders + ' 张出库单（已取消的不计），在 ' + v.picks +
+        ' 张拣选单里。点一下只看包含这一天的拣选单，可以多选';
+      chip.addEventListener('click', () => toggle(day));
+      dueChips.append(chip);
+    });
+  }
+
   function render() {
     const b = state.board;
     renderChips();
+    renderDueChips();
     content.textContent = '';
     const d = state.data;
     whEl.textContent = (d && d.warehouse) || stored('WAREHOUSE_NAME');
@@ -1052,11 +1224,27 @@
       if (!cards.length) return;
       const sec = el('div', 'sec s-' + s.key);
       const sh = el('div', 'sh');
+      // 每种状态那一行右边有个「收起」：点一下这种状态的卡片收起来只留这一行，再点展开
+      const folded = state.prefs.collapsed.indexOf(s.key) >= 0;
+      const fold = el('span', 'fold', folded ? '展开 ▾' : '收起 ▴');
+      fold.title = folded ? '点一下把「' + s.text + '」的 ' + cards.length + ' 张卡片展开' : '点一下把「' + s.text + '」的卡片收起，只留这一行（会记住，刷新后还是收着的）';
+      fold.addEventListener('click', () => {
+        const at = state.prefs.collapsed.indexOf(s.key);
+        if (at >= 0) state.prefs.collapsed.splice(at, 1);
+        else state.prefs.collapsed.push(s.key);
+        savePrefs();
+        render();
+      });
       sh.append(el('span', 'dot'), document.createTextNode(s.text + ' '),
-        el('span', 'cnt', cards.length + ' 张 · ' + cards.reduce((n, c) => n + c.orders, 0) + ' 单'), el('span', 'd', s.desc));
-      const grid = el('div', 'grid');
-      cards.forEach((c) => grid.append(cardEl(c, d.tz, q, today)));
-      sec.append(sh, grid);
+        el('span', 'cnt', cards.length + ' 张 · ' + cards.reduce((n, c) => n + c.orders, 0) + ' 单'), el('span', 'd', s.desc), fold);
+      sec.append(sh);
+      if (!folded) {
+        const grid = el('div', 'grid');
+        cards.forEach((c) => grid.append(cardEl(c, d.tz, q, today)));
+        sec.append(grid);
+      } else {
+        sec.classList.add('folded');
+      }
       content.append(sec);
     });
   }
@@ -1118,10 +1306,12 @@
       const data = await runBoard(run, call, progress);
       state.data = data;
       rebuild();
-      // 已经不在「复核中」的拣选单（复核完了、或者不在看板上了），包裹清单和复核任务不用再记着
+      // 已经不在看板上的拣选单，反查出库单的结果不用再记着；复核任务只给还在复核中的记
       const reviewing = () => state.board.cards.filter((c) => c.status === 'reviewing');
-      const alive = new Set(reviewing().map((c) => c.pickNo));
-      [state.pkg, state.rev, state.live, state.revAt, state.pkgErr].forEach((m) => Array.from(m.keys()).forEach((no) => { if (!alive.has(no)) m.delete(no); }));
+      const onBoard = new Set(state.board.cards.map((c) => c.pickNo));
+      const inReview = new Set(reviewing().map((c) => c.pickNo));
+      [state.due, state.pkg, state.pkgErr].forEach((m) => Array.from(m.keys()).forEach((no) => { if (!onBoard.has(no)) m.delete(no); }));
+      [state.rev, state.live, state.revAt].forEach((m) => Array.from(m.keys()).forEach((no) => { if (!inReview.has(no)) m.delete(no); }));
       rebuild();
       render();
       loaded = true;
@@ -1132,47 +1322,56 @@
       const stats = { pkgCalls: 0, pkgDone: 0, pkgLeft: 0, pkgPartial: 0, revCalls: 0, revLeft: 0, revMissing: 0, revFail: '' };
       const pkgFail = { picks: [], text: '', streak: 0, skipped: 0, verify: false };
 
-      if (state.prefs.showRev) {
-        // ① 包裹清单：复核中、还没查过的拣选单，一张一个请求，复核开始得早的先查
-        if (!paused()) {
-          const want = reviewing().filter((c) => !state.pkg.has(c.pickNo) && !erredLately(c.pickNo));
-          const codes = cancelStatusCodes();
-          for (let i = 0; i < want.length; i++) {
-            const c = want[i];
-            const need = Math.max(1, Math.ceil(c.orders / CONFIG.pkg.pageSize));
-            if (stats.pkgCalls + need > CONFIG.pkg.maxCalls) { stats.pkgLeft = want.length - i; break; }
-            progress('包裹清单 ' + (i + 1) + ' / ' + want.length + ' 张拣选单');
-            let res;
-            try {
-              res = await collectOrders((body) => call(CONFIG.pkg.apiPath, body, { 'agw-js-conv': 'str' }), c.pickNo);
-            } catch (err) {
-              // WMS 对这一张报错（接口有返回、只是返回的是错误）时记下来接着查别的；登录失效、断网这类照旧整个停下
-              if (!err || err.code !== 'API') throw err;
-              state.lastError = { at: Date.now(), step: run.step, path: err.path, code: err.apiCode, text: err.detail, raw: err.raw, picks: [c.pickNo] };
-              state.pkgErr.set(c.pickNo, { at: Date.now(), text: err.detail });
-              stats.pkgCalls++;
-              pkgFail.picks.push(c.pickNo);
-              pkgFail.text = err.detail;
-              const rest = want.length - i - 1;
-              // 要求滑块验证：一直停到人把勾去掉再勾上，不按时间自动恢复
-              if (err.verify) { pkgFail.verify = true; pkgFail.skipped = rest; state.pkgPause = { until: Infinity, text: err.detail, verify: true }; rebuild(); render(); break; }
-              rebuild();
-              render();
-              if (++pkgFail.streak >= CONFIG.failStreak) { pkgFail.skipped = rest; state.pkgPause = { until: Date.now() + CONFIG.pauseMinutes * 60000, text: err.detail }; break; }
-              continue;
-            }
-            pkgFail.streak = 0;
-            state.pkgErr.delete(c.pickNo);
-            stats.pkgCalls += res.calls;
-            if (!res.complete) stats.pkgPartial++;
-            state.pkg.set(c.pickNo, Object.assign(pkgList(res.list, codes), { at: Date.now() }));
-            stats.pkgDone++;
-            savePkgStore();
+      // ① 反查出库单：查一次同时拿到各应出库日期的单数和包裹清单，一张拣选单一个请求。
+      //    勾了「查应出库日期」：看板上还没查过的拣选单都查；只勾了「查复核明细」：只查复核中、还没有包裹清单的。
+      //    复核中的先查，其余按看板上的顺序（流程靠前、等得久的在前）
+      if ((state.prefs.showDue || state.prefs.showRev) && !paused()) {
+        const emptyTtl = CONFIG.pkg.emptyRecheckMinutes * 60000;
+        const needDue = (c) => { const d = state.due.get(c.pickNo); return !d || (d.rows === 0 && Date.now() - d.at >= emptyTtl); };
+        const needPkg = (c) => c.status === 'reviewing' && !state.pkg.has(c.pickNo);
+        const want = state.board.cards
+          .filter((c) => ((state.prefs.showDue && needDue(c)) || (state.prefs.showRev && needPkg(c))) && !erredLately(c.pickNo))
+          .sort((a, b) => (a.status === 'reviewing' ? 0 : 1) - (b.status === 'reviewing' ? 0 : 1));
+        const codes = cancelStatusCodes();
+        for (let i = 0; i < want.length; i++) {
+          const c = want[i];
+          const need = Math.max(1, Math.ceil(c.orders / CONFIG.pkg.pageSize));
+          if (stats.pkgCalls + need > CONFIG.pkg.maxCalls) { stats.pkgLeft = want.length - i; break; }
+          progress('出库单 ' + (i + 1) + ' / ' + want.length + ' 张拣选单');
+          let res;
+          try {
+            res = await collectOrders((body) => call(CONFIG.pkg.apiPath, body, { 'agw-js-conv': 'str' }), c.pickNo);
+          } catch (err) {
+            // WMS 对这一张报错（接口有返回、只是返回的是错误）时记下来接着查别的；登录失效、断网这类照旧整个停下
+            if (!err || err.code !== 'API') throw err;
+            state.lastError = { at: Date.now(), step: run.step, path: err.path, code: err.apiCode, text: err.detail, raw: err.raw, picks: [c.pickNo] };
+            state.pkgErr.set(c.pickNo, { at: Date.now(), text: err.detail });
+            stats.pkgCalls++;
+            pkgFail.picks.push(c.pickNo);
+            pkgFail.text = err.detail;
+            const rest = want.length - i - 1;
+            // 要求滑块验证：一直停到人把勾去掉再勾上，不按时间自动恢复
+            if (err.verify) { pkgFail.verify = true; pkgFail.skipped = rest; state.pkgPause = { until: Infinity, text: err.detail, verify: true }; rebuild(); render(); break; }
             rebuild();
             render();
+            if (++pkgFail.streak >= CONFIG.failStreak) { pkgFail.skipped = rest; state.pkgPause = { until: Date.now() + CONFIG.pauseMinutes * 60000, text: err.detail }; break; }
+            continue;
           }
+          pkgFail.streak = 0;
+          state.pkgErr.delete(c.pickNo);
+          stats.pkgCalls += res.calls;
+          if (!res.complete) stats.pkgPartial++;
+          const at = Date.now();
+          state.due.set(c.pickNo, Object.assign(dueSummary(res.list, data.tz, codes), { at }));
+          state.pkg.set(c.pickNo, Object.assign(pkgList(res.list, codes), { at }));
+          stats.pkgDone++;
+          saveStores();
+          rebuild();
+          render();
         }
+      }
 
+      if (state.prefs.showRev) {
         // ② 复核任务：有包裹清单的拣选单里还没复核完的包裹，不分拣选单凑成 100 个一批
         const owner = new Map();
         const needPkgs = [];
@@ -1217,7 +1416,7 @@
 
       const b = state.board;
       const extra = [];
-      if (stats.pkgCalls) extra.push(stats.pkgCalls + ' 个查包裹清单');
+      if (stats.pkgCalls) extra.push(stats.pkgCalls + ' 个反查 ' + (stats.pkgDone + pkgFail.picks.length) + ' 张拣选单的出库单');
       if (stats.revCalls) extra.push(stats.revCalls + ' 个查复核任务');
       let msg = '刷新完成（' + fmtClock(data.asOf, data.tz) + '）：在作业的单品单件拣选单 ' + b.total + ' 张、共 ' + b.orders + ' 单（待拣选 ' + b.counts.waitpick + ' 张、拣选中 ' +
         b.counts.picking + ' 张、已拣选 ' + b.counts.picked + ' 张、复核中 ' + b.counts.reviewing + ' 张），发了 ' + run.calls + ' 个 WMS 请求' +
@@ -1225,19 +1424,19 @@
       if (b.old.length) msg += '另有 ' + b.old.length + ' 张建了超过 ' + CONFIG.pick.maxAgeDays + ' 天的老单没有显示。';
       const notes = [];
       if (pkgFail.picks.length && !pkgFail.verify) {
-        notes.push('有 ' + pkgFail.picks.length + ' 张拣选单的包裹清单没查到，WMS 返回错误：' + pkgFail.text + '（' + pkgFail.picks.slice(0, 3).join('、') + (pkgFail.picks.length > 3 ? ' 等' : '') + '）' +
+        notes.push('有 ' + pkgFail.picks.length + ' 张拣选单的出库单没查到（应出库日期 / 复核明细出不来），WMS 返回错误：' + pkgFail.text + '（' + pkgFail.picks.slice(0, 3).join('、') + (pkgFail.picks.length > 3 ? ' 等' : '') + '）' +
           (pkgFail.streak >= CONFIG.failStreak ? '，连着 ' + CONFIG.failStreak + ' 张都报错' + (pkgFail.skipped > 0 ? '，剩下 ' + pkgFail.skipped + ' 张这次没再查' : '') :
             '，其余的照常查了；' + CONFIG.errorRetryMinutes + ' 分钟后再刷新会重查'));
       }
       const p = state.pkgPause;
-      if (p && state.prefs.showRev) {
+      if (p && (state.prefs.showDue || state.prefs.showRev)) {
         if (p.verify) notes.push(verifyText(p.text) + (pkgFail.skipped > 0 ? '（这次还有 ' + pkgFail.skipped + ' 张没查）' : '') + '；卡片其余内容不受影响');
         else {
-          notes.push('查包裹清单的接口现在不通（WMS 返回错误：' + p.text + '），先停查到 ' + fmtClock(Math.floor(p.until / 1000), data.tz).slice(0, 5) +
-            '，这期间刷新不再查它；想马上重试，把上面「查复核明细」的勾去掉再勾上，然后点刷新');
+          notes.push('反查出库单的接口现在不通（WMS 返回错误：' + p.text + '），先停查到 ' + fmtClock(Math.floor(p.until / 1000), data.tz).slice(0, 5) +
+            '，这期间刷新不再查它；想马上重试，把上面「查应出库日期」或「查复核明细」的勾去掉再勾上，然后点刷新');
         }
       }
-      if (stats.pkgLeft > 0) notes.push('还有 ' + stats.pkgLeft + ' 张拣选单的包裹清单没查（一次最多 ' + CONFIG.pkg.maxCalls + ' 个请求），下次刷新接着查');
+      if (stats.pkgLeft > 0) notes.push('还有 ' + stats.pkgLeft + ' 张拣选单的出库单没查（一次最多 ' + CONFIG.pkg.maxCalls + ' 个请求），下次刷新接着查');
       if (stats.pkgPartial > 0) notes.push('有 ' + stats.pkgPartial + ' 张拣选单的出库单没拉全，单数可能偏少');
       if (stats.revFail) notes.push('复核任务没查全，WMS 返回错误：' + stats.revFail + '；卡片上是已经查到的部分');
       if (stats.revLeft > 0) notes.push('还有 ' + stats.revLeft + ' 个包裹的复核任务没查（一次最多 ' + CONFIG.review.maxCalls + ' 个请求），下次刷新接着查');
@@ -1254,9 +1453,9 @@
       // 拣选单 / 任务列表本身被要求滑块验证：自动刷新先停，免得隔几分钟又去撞一次
       if (err && err.verify) state.autoHold = true;
       setStatus(cancelled ? 'idle' : 'err', errorText(err) + (!cancelled && run.step ? '\n出错的那一步：' + run.step + '（已发 ' + run.calls + ' 个请求）' : '') +
-        (loaded ? '\n卡片已经是这一次的结果，只是复核明细没查完，再点「刷新」会接着查。' : (state.board ? '\n下面仍是上一次的结果。' : '')));
+        (loaded ? '\n卡片已经是这一次的结果，只是应出库日期 / 复核明细没查完，再点「刷新」会接着查。' : (state.board ? '\n下面仍是上一次的结果。' : '')));
     } finally {
-      savePkgStore(); // 中途出错也把已经查到的包裹清单记下来，下次不用重查
+      saveStores(); // 中途出错也把已经查到的出库单结果记下来，下次不用重查
       state.run = null;
       setRunning(false);
       scheduleAuto();
@@ -1264,13 +1463,13 @@
     }
   }
 
-  // 卡片上的「重查」：把这一张拣选单的包裹清单和复核任务都丢掉，重新刷新一次
+  // 卡片上的「重查」：把这一张拣选单反查出库单的结果（应出库日期、包裹清单）和复核任务都丢掉，重新刷新一次
   function recheck(pickNo) {
     if (state.run) return; // 正在刷新时不插队
-    [state.pkg, state.rev, state.live, state.revAt, state.pkgErr].forEach((m) => m.delete(pickNo));
+    [state.due, state.pkg, state.rev, state.live, state.revAt, state.pkgErr].forEach((m) => m.delete(pickNo));
     // 人点了重查 = 想马上再试：之前因为连着报错停下的，顺便解除（要求滑块验证的不解除，那个要人先去做验证、再重新勾选）
     if (state.pkgPause && !state.pkgPause.verify) state.pkgPause = null;
-    savePkgStore();
+    saveStores();
     start();
   }
 
@@ -1293,7 +1492,9 @@
   stopBtn.addEventListener('click', () => { if (state.run) { state.run.cancelled = true; setStatus('loading', '正在停止…'); } });
   autoSel.addEventListener('change', () => { state.prefs.auto = num(autoSel.value); savePrefs(); scheduleAuto(); if (state.board) render(); });
   qInput.addEventListener('input', () => { state.filter.q = qInput.value; render(); });
+  // 两个勾查的是同一个接口：重新勾任何一个，都把因为滑块验证 / 连着报错停下的解除，报过错的也重新查
   revBox.addEventListener('change', () => { state.prefs.showRev = revBox.checked; state.pkgPause = null; state.pkgErr.clear(); savePrefs(); if (state.board) render(); });
+  dueBox.addEventListener('change', () => { state.prefs.showDue = dueBox.checked; state.pkgPause = null; state.pkgErr.clear(); savePrefs(); if (state.board) render(); });
   setRunning(false);
 
   // 不发请求，每分钟按当前时间重算一次「已经多久了」
@@ -1310,6 +1511,7 @@
     setFilter: (f) => {
       Object.assign(state.filter, f || {});
       state.filter.status = new Set((f && f.status) || state.filter.status || []);
+      state.filter.due = new Set((f && f.due) || state.filter.due || []);
       if (state.board) render();
     },
     config: CONFIG,
