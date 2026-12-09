@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTP WMS 一单一看板
 // @namespace    yqn.ttp.singleboard
-// @version      0.2.6
+// @version      0.2.7
 // @description  在 TikTok WMS 页面内看单品单件（一单一）拣选单的拣货和复核进度：一张拣选单一张卡片，写共多少单；还没拣完的写已拣多少单；复核中的写已复核多少单、每个复核员复核了多少、第一个到最后一个包裹用了多久；带各应出库日期的出库单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-single-board.user.js
@@ -82,10 +82,11 @@
     timeoutMs: 60000,
     // 卡片上的异常口径（用户 2026-12-09 定的），看板标卡片和定时播报用的是同一套。这里是默认值；页面上方可以改，改了记在这台电脑上。
     //   生产异常 = 卡片停在现在这个状态超过 blockHours 小时（卡片上「已 X」那个时间）
-    //   UPH 异常 = 拣货或复核历时满 minMinutes 分钟、每小时做的单数低于设定值
+    //   UPH 异常 = 拣货或复核历时满 minMinutes 分钟、每小时做的件数低于设定值。
+    //   UPH 一律按件算，不按单（用户 2026-12-09 定的）；单品单件的拣选单一单就是一件，数一样，只是说法和算的东西要对
     alert: {
-      pickUph: 120, // 拣货：每小时拣的单数低于这个数就标红
-      reviewUph: 80, // 复核：某个复核员每小时复核的单数低于这个数就标红
+      pickUph: 120, // 拣货：每小时拣的件数低于这个数就标红
+      reviewUph: 80, // 复核：某个复核员每小时复核的件数低于这个数就标红
       blockHours: 2, // 停在一个状态超过这么多小时算生产异常
       minMinutes: 10, // 历时不到这么多分钟的不算 UPH
     },
@@ -246,10 +247,12 @@
     return days.length ? days : [DUE_NONE];
   }
 
-  // 复核任务只留用得上的几项：包裹号、复核员、状态、开始时间（领取时间差不多就是开始）、完成时间
+  // 复核任务只留用得上的几项：包裹号、复核员、状态、开始时间（领取时间差不多就是开始）、完成时间、件数
+  // （q：任务上的实际件数，没写就看应做件数，再没有按 1 件——单品单件一个包裹就是一件。复核的 UPH 按它算）
   const lite = (t) => ({
     pkg: String(t.releated_order_no || ''), op: String(t.operator || '').trim(), st: num(t.status),
     s: num(t.start_time) || num(t.fetch_time), f: num(t.finish_time), tb: String(t.task_batch_no || ''),
+    q: num(t.actual_qty) || num(t.expected_qty) || 1,
   });
 
   // 一个包裹万一有不止一条复核任务：已完成的优先，其次已领取的，再其次时间最新的
@@ -289,8 +292,9 @@
       if (f > last) last = f;
       const name = t.op || '（没记复核员）';
       let p = people.get(name);
-      if (!p) { p = { name, n: 0, first: 0, last: 0 }; people.set(name, p); }
-      p.n++;
+      if (!p) { p = { name, n: 0, q: 0, first: 0, last: 0 }; people.set(name, p); }
+      p.n++; // 复核了几单（几个包裹）
+      p.q += t.q || 1; // 复核了几件
       if (s && (!p.first || s < p.first)) p.first = s;
       if (f > p.last) p.last = f;
     });
@@ -543,14 +547,14 @@
 
   // 一张卡片上的异常。口径是用户 2026-12-09 定的，数在 a 里（CONFIG.alert 是默认值，页面上方可以改）：
   //   生产异常 prod = 卡片停在现在这个状态超过 a.blockHours 小时
-  //   UPH 异常 = 拣货（整张拣选单：已拣单数 ÷ 拣选用时）或复核（每个复核员：复核单数 ÷ 他第一个到最后一个包裹的时长）低于设定值
+  //   UPH 异常 = 拣货（整张拣选单：已拣件数 ÷ 拣选用时）或复核（每个复核员：复核件数 ÷ 他第一个到最后一个包裹的时长）低于设定值
   // 返回 { prod, pick: { uph, low } 或 null, people: 复核员名 → { uph, low }, uph: 有没有哪一项偏低 }
   function cardFlags(c, a) {
     const pu = uphOf(c.picked, c.pickSec, a.minMinutes);
     const pick = pu == null ? null : { uph: pu, low: pu < a.pickUph };
     const people = new Map();
     ((c.review && c.review.people) || []).forEach((p) => {
-      const u = uphOf(p.n, p.span, a.minMinutes);
+      const u = uphOf(p.q == null ? p.n : p.q, p.span, a.minMinutes);
       if (u != null) people.set(p.name, { uph: u, low: u < a.reviewUph });
     });
     let low = !!(pick && pick.low);
@@ -574,10 +578,10 @@
         if (c.status === 'reviewing' && c.review) more = '，复核到 ' + c.review.reviewed + ' / ' + c.review.total + ' 单';
         add('prod', c.status, c.statusText + '已 ' + durText(c.waited) + '（超过 ' + a.blockHours + ' 小时）' + more);
       }
-      if (f.pick && f.pick.low) add('uph', 'pick', '拣货 ' + durText(c.pickSec) + ' 拣了 ' + c.picked + ' 单，每小时 ' + Math.round(f.pick.uph) + ' 单（低于 ' + a.pickUph + '）' + who);
+      if (f.pick && f.pick.low) add('uph', 'pick', '拣货 ' + durText(c.pickSec) + ' 拣了 ' + c.picked + ' 件，每小时 ' + Math.round(f.pick.uph) + ' 件（低于 ' + a.pickUph + '）' + who);
       ((c.review && c.review.people) || []).forEach((p) => {
         const x = f.people.get(p.name);
-        if (x && x.low) add('uph', 'review', '复核员 ' + p.name + ' ' + durText(p.span) + ' 复核 ' + p.n + ' 单，每小时 ' + Math.round(x.uph) + ' 单（低于 ' + a.reviewUph + '）', p.name);
+        if (x && x.low) add('uph', 'review', '复核员 ' + p.name + ' ' + durText(p.span) + ' 复核 ' + (p.q == null ? p.n : p.q) + ' 件，每小时 ' + Math.round(x.uph) + ' 件（低于 ' + a.reviewUph + '）', p.name);
       });
     });
     return out;
@@ -1065,10 +1069,10 @@
   const alertSum = el('span', 'sp');
   const cfgText = (t) => document.createTextNode(t);
   bar3.append(el('span', 'cl', '异常口径'), cfgText('UPH 异常：拣货每小时低于'),
-    numBox('pickUph', '1', '拣货 UPH = 已拣单数 ÷ 拣选用时（从开始拣选算起）。拣了满 ' + CONFIG.alert.minMinutes + ' 分钟才算，低于这个数就标红、算 UPH 异常'),
-    cfgText('单 · 复核每小时低于'),
-    numBox('reviewUph', '1', '复核 UPH = 某个复核员在这张拣选单上复核的单数 ÷ 他第一个到最后一个包裹的时长。满 ' + CONFIG.alert.minMinutes + ' 分钟才算，低于这个数就标红、算 UPH 异常'),
-    cfgText('单'), el('span', 'vsep'), cfgText('生产异常：停在一个状态超过'),
+    numBox('pickUph', '1', '拣货 UPH = 已拣件数 ÷ 拣选用时（从开始拣选算起）。拣了满 ' + CONFIG.alert.minMinutes + ' 分钟才算，低于这个数就标红、算 UPH 异常'),
+    cfgText('件 · 复核每小时低于'),
+    numBox('reviewUph', '1', '复核 UPH = 某个复核员在这张拣选单上复核的件数 ÷ 他第一个到最后一个包裹的时长。满 ' + CONFIG.alert.minMinutes + ' 分钟才算，低于这个数就标红、算 UPH 异常'),
+    cfgText('件'), el('span', 'vsep'), cfgText('生产异常：停在一个状态超过'),
     numBox('blockHours', '0.5', '卡片停在现在这个状态（卡片上「已 X」那个时间）超过这么多小时，算生产异常'),
     cfgText('小时'), alertReset, alertSum);
   const content = el('div', '');
@@ -1159,7 +1163,7 @@
   // 「UPH 86」这样的小标签，低于设定值的标红。x：{ uph, low }；what：算的是什么，写在悬停提示里
   function uphEl(x, limit, what) {
     const e = el('span', 'uph' + (x.low ? ' low' : ''), 'UPH ' + Math.round(x.uph));
-    e.title = what + '，每小时 ' + Math.round(x.uph) + ' 单' + (x.low ? '，低于设定的 ' + limit : '（设定的下限是 ' + limit + '）');
+    e.title = what + '，每小时 ' + Math.round(x.uph) + ' 件' + (x.low ? '，低于设定的 ' + limit : '（设定的下限是 ' + limit + '）');
     return e;
   }
 
@@ -1206,7 +1210,7 @@
 
     if (r.people.length) {
       const rv = el('div', 'rv');
-      rv.append(el('span', 'lab', '复核员 ' + r.people.length + ' 人 · 复核单数 · 第一个 → 最后一个包裹 · 时长 · UPH（满 ' + CONFIG.alert.minMinutes + ' 分钟才算）'));
+      rv.append(el('span', 'lab', '复核员 ' + r.people.length + ' 人 · 复核单数 · 第一个 → 最后一个包裹 · 时长 · UPH（按件，满 ' + CONFIG.alert.minMinutes + ' 分钟才算）'));
       r.people.forEach((x) => {
         const row = el('div', 'rr');
         const qty = el('span', 'rq');
@@ -1214,7 +1218,7 @@
         row.append(el('span', 'rn', x.name), qty,
           el('span', 'rt', x.first && x.last ? fmtShort(x.first, tz, today) + ' → ' + fmtShort(x.last, tz, today) : ''),
           el('span', 'rd', x.first && x.last ? durText(x.span) : ''),
-          fl && fl.people.get(x.name) ? uphEl(fl.people.get(x.name), alertCfg().reviewUph, x.name + ' ' + durText(x.span) + ' 复核 ' + x.n + ' 单') : el('span', 'uph', ''));
+          fl && fl.people.get(x.name) ? uphEl(fl.people.get(x.name), alertCfg().reviewUph, x.name + ' ' + durText(x.span) + ' 复核 ' + (x.q == null ? x.n : x.q) + ' 件') : el('span', 'uph', ''));
         row.title = x.name + ' 复核了 ' + x.n + ' 单' + (r.reviewed ? '（占已复核的 ' + Math.round((x.n / r.reviewed) * 100) + '%）' : '') +
           (x.first && x.last ? '\n第一个包裹 ' + fmtTime(x.first, tz) + ' 开始 → 最后一个 ' + fmtTime(x.last, tz) + ' 完成，用了 ' + durText(x.span) : '');
         if (q && x.name.toLowerCase().indexOf(q) >= 0) row.classList.add('hit');
@@ -1246,7 +1250,7 @@
     }
     if (fl.uph) {
       const t = el('span', 'ab t-uph', 'UPH 异常');
-      t.title = '拣货或复核的每小时单数低于设定值（拣货 ' + a.pickUph + '、复核 ' + a.reviewUph + '），卡片上标红的就是';
+      t.title = '拣货或复核的每小时件数低于设定值（拣货 ' + a.pickUph + '、复核 ' + a.reviewUph + '），卡片上标红的就是';
       ph.append(t);
     }
     // 看板上合成一种「待拣选」的，卡片上单独标出 WMS 里原本是 已创建 / 待拣选 / 已分配 哪一种（用户 2026-12-07 要的）
@@ -1287,7 +1291,7 @@
     if (c.status === 'picking' || c.prePick) {
       const rest = c.prePick ? '还没开始拣' : (c.orders > c.picked ? '还剩 ' + (c.orders - c.picked) + ' 单' : '');
       card.append(progressEl('已拣', c.picked, c.orders, rest + (fl.pick && rest ? ' · ' : ''),
-        fl.pick ? uphEl(fl.pick, a.pickUph, '拣货 ' + durText(c.pickSec) + ' 拣了 ' + c.picked + ' 单') : null));
+        fl.pick ? uphEl(fl.pick, a.pickUph, '拣货 ' + durText(c.pickSec) + ' 拣了 ' + c.picked + ' 件') : null));
       if (c.pickIdle && !c.prePick) card.append(el('div', 'foot', '有 ' + c.pickIdle + ' 条拣选任务还没人领取'));
     } else {
       const done = el('div', 'line');
@@ -1296,7 +1300,7 @@
       if (c.picked && c.picked !== c.orders) bits.push('实拣 ' + c.picked + ' 件');
       if (c.pickStart && c.pickEnd) bits.push('拣选 ' + fmtShort(c.pickStart, tz, today) + ' → ' + fmtShort(c.pickEnd, tz, today) + ' · 用时 ' + durText(c.pickSec));
       if (bits.length) done.append(el('span', 'muted', ' · ' + bits.join(' · ')));
-      if (fl.pick) done.append(el('span', 'muted', ' · '), uphEl(fl.pick, a.pickUph, '拣货 ' + durText(c.pickSec) + ' 拣了 ' + c.picked + ' 单'));
+      if (fl.pick) done.append(el('span', 'muted', ' · '), uphEl(fl.pick, a.pickUph, '拣货 ' + durText(c.pickSec) + ' 拣了 ' + c.picked + ' 件'));
       card.append(done);
     }
 
