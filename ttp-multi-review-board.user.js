@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTP WMS 一单多复核看板
 // @namespace    yqn.ttp.multireview
-// @version      0.3.1
+// @version      0.3.2
 // @description  在 TikTok WMS 页面内看一单多拣选单的复核进度：一张复核中的拣选单一张卡片，写共多少单、已复核多少单、每个复核员做了几个出库复核任务、多少件、多少单、用了多久，整张单的复核总人时；带各应出库日期还没复核的单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-multi-review-board.user.js
@@ -17,7 +17,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.3.1';
+  const VERSION = '0.3.2';
   const IN_PAGE = typeof window !== 'undefined' && typeof document !== 'undefined';
   // 脚本申请了油猴的存储权限，这种情况下脚本里的 window 可能是油猴包过一层的，页面真正的 window 是 unsafeWindow。
   // WMS 的签名组件挂在页面自己的 XMLHttpRequest 上，取数必须用 PAGE 上的那个
@@ -33,7 +33,8 @@
     pick: {
       apiPath: '/api/v1/supply_chain_wms/pc/outbound/list_pick_order_request',
       // 看板上有哪些拣选单：操作类型是「一单多」(60) 的普通拣选单(1)，状态 复核中(701)——用户 2026-12-08 贴的筛选条件。
-      // 复核完的（702）不拉，所以复核完的卡片会自己从看板上消失。WMS 里还挂着复核中、但每一单都已复核或已取消的，看板也不显示（见 reviewDone）
+      // 复核完的（702）不拉，所以复核完的卡片会自己从看板上消失。WMS 里还挂着复核中、但每一单都已复核或已取消的
+      // （拣选失败 / 复核失败的异常单不算在里面），看板也不显示（见 reviewDone）
       filter: { pick_order_status: [701], pick_order_op_type: 60, pick_order_type_list: [1], zone_pick_moding_list: [1] },
       pageSize: 50,
       maxPages: 20,
@@ -71,6 +72,18 @@
       maxCalls: 60, // 一次刷新最多为它发多少个请求，没查完的下次刷新接着查
       // 「已取消」的出库单状态编码：600（2026-12-03 从 WMS 页面的字典里读到的）。除了这里列的，还会看出库单的 is_cancel 字段
       cancelStatus: [600],
+      // 「拣选失败」「复核失败」的出库单状态编码：310、380（2026-12-08 从交易发货单页面自己的脚本里读到的，页面的多语言字典里没有这两个）。
+      // 这两种是异常单，另外单独处理，不算正常订单的未复核（用户 2026-12-08 定的）：不数进「未复核」，也不数进总单数；
+      // 一张拣选单剩下的全是这两种，就当它复核完了。想恢复成原来的算法，把这里改成 []
+      failStatus: [310, 380],
+      failNames: { 310: '拣选失败', 380: '复核失败' },
+      // 出库单是反查之后才变成失败的，看板不会知道，所以每次刷新另用 1 个请求把全仓现在是这两种状态的出库单查回来
+      // （不带拣选单号、只按状态筛；2026-12-08 在真 WMS 上是 44 张，一页就拿全了），按包裹号对上各张拣选单。
+      // 2026-12-08 看到的真数据：这些单的包裹复核任务一直停在状态 100（拣选失败的操作人是 automation、已复核件数大于 0；
+      // 复核失败的操作人是复核员、已复核件数是 0），少数是 600 或者没有任务——光看复核任务认不出来，只能看出库单状态。
+      // 用的就是会要求滑块验证的那个接口，所以自动刷新时两次之间至少隔这么多分钟；手动点「刷新」每次都查
+      failEveryMinutes: 5,
+      failMaxPages: 4, // 最多翻几页（一页 500 张）。翻不完时只把查到的标成失败，不把没查到的当成「已经不是失败了」
     },
     review: {
       // 一次刷新最多为复核任务发多少个请求，没查完的下次刷新接着查。一单多的拣选单一张四五百单，
@@ -232,30 +245,69 @@
     return !!cancelCodes && cancelCodes.has(num(o.outbound_status));
   }
 
+  // 出库单是不是「拣选失败 / 复核失败」这类异常单：是就返回它的状态编码，不是返回 0
+  function failCode(o, failCodes) {
+    const st = num(o && o.outbound_status);
+    return failCodes && failCodes.has(st) ? st : 0;
+  }
+  const failName = (code) => (CONFIG.pkg.failNames && CONFIG.pkg.failNames[code]) || ('状态 ' + code);
+
   // 一张拣选单名下的出库单 → 要复核的包裹号。已取消的出库单不算，只记个数。
   // dayOf：包裹号 → 它那张出库单的应出库日期（仓库时区的日历日；没有应出库时间的是空字符串）
-  function pkgList(orders, cancelCodes, tz) {
+  // fail：包裹号 → 状态编码，出库单现在是拣选失败 / 复核失败的那些（它们也在 pkgs 里）
+  function pkgList(orders, cancelCodes, tz, failCodes) {
     const pkgs = [];
     const dayOf = new Map();
+    const fail = new Map();
     let cancelled = 0;
     let noPkg = 0;
     (orders || []).forEach((o) => {
       if (isCancelled(o, cancelCodes)) { cancelled++; return; }
+      const fc = failCode(o, failCodes);
       const no = String(o.pkg_no || '').trim();
-      if (!no) { noPkg++; return; }
+      // 没有包裹号的出库单没法查复核任务；它要是本来就是失败的异常单，反正不算，不用记
+      if (!no) { if (!fc) noPkg++; return; }
       if (dayOf.has(no)) return;
       dayOf.set(no, tz ? dayKey(o.latest_ob_time, tz) : '');
       pkgs.push(no);
+      if (fc) fail.set(no, fc);
     });
-    return { pkgs, dayOf, cancelled, noPkg, rows: (orders || []).length };
+    return { pkgs, dayOf, fail, cancelled, noPkg, rows: (orders || []).length };
   }
 
-  // 看板记一张拣选单的包裹不记整份清单，只记：一共多少个（total）、其中还没复核完的是哪些（left）。
+  // 看板记一张拣选单的包裹不记整份清单，只记：一共多少个（total）、其中还没复核完的是哪些（left）、
+  // 出库单是拣选失败 / 复核失败的是哪些（fail：包裹号 → 状态编码，这些不在 left 里，不算未复核）。
   // 复核完的包裹不会再变，查到一个就把它算进汇总（见 foldBatch）、从 left 里拿掉，以后不再查
-  // day：还没复核完的包裹各自的应出库日期（包裹号 → 日期），用来数「各应出库日期还有多少单没复核」
-  function pkgInfo(orders, cancelCodes, at, tz) {
-    const l = pkgList(orders, cancelCodes, tz);
-    return { total: l.pkgs.length, left: new Set(l.pkgs), day: l.dayOf, cancelled: l.cancelled, noPkg: l.noPkg, rows: l.rows, at: num(at) };
+  // day：还没复核完的（含失败的）包裹各自的应出库日期（包裹号 → 日期），用来数「各应出库日期还有多少单没复核」
+  function pkgInfo(orders, cancelCodes, at, tz, failCodes) {
+    const l = pkgList(orders, cancelCodes, tz, failCodes);
+    return { total: l.pkgs.length, left: new Set(l.pkgs.filter((p) => !l.fail.has(p))), fail: l.fail, day: l.dayOf,
+      cancelled: l.cancelled, noPkg: l.noPkg, rows: l.rows, at: num(at) };
+  }
+
+  // 把「现在全仓哪些包裹的出库单是拣选失败 / 复核失败」对到一张拣选单上。failed：包裹号 → 状态编码。
+  // 还没复核的包裹出库单变成失败了：从 left 挪到 fail；原来失败的现在不在名单里了（处理好了、又成了正常单）：挪回 left，
+  // 之后和别的没复核的包裹一样去查复核任务。addOnly：名单没拉全时只往 fail 里加，不往回挪。返回动了几个
+  function applyFailed(info, failed, addOnly) {
+    if (!info || !failed) return 0;
+    if (!info.fail) info.fail = new Map();
+    let moved = 0;
+    Array.from(info.left).forEach((pkg) => {
+      const code = failed.get(pkg);
+      if (!code) return;
+      info.left.delete(pkg);
+      info.fail.set(pkg, code);
+      moved++;
+    });
+    Array.from(info.fail.keys()).forEach((pkg) => {
+      const code = failed.get(pkg);
+      if (code) { if (info.fail.get(pkg) !== code) { info.fail.set(pkg, code); moved++; } return; }
+      if (addOnly) return;
+      info.fail.delete(pkg);
+      info.left.add(pkg);
+      moved++;
+    });
+    return moved;
   }
 
   // 一张拣选单名下的出库单 → 各应出库日期有多少张（已取消的不数，单独记个数）。
@@ -391,8 +443,15 @@
     const people = Array.from(a.people.values())
       .map((p) => ({ name: p.name, n: p.n, first: p.first, last: p.last, span: p.first && p.last ? Math.max(0, p.last - p.first) : 0 }))
       .sort((x, y) => y.n - x.n || (x.first || Infinity) - (y.first || Infinity) || x.name.localeCompare(y.name));
+    // 出库单是拣选失败 / 复核失败的：不算未复核，也不算进总数（用户 2026-12-08 定的），只在卡片上单独写一句
+    const failBy = new Map();
+    const failList = [];
+    (info.fail || new Map()).forEach((code, pkg) => { failBy.set(code, (failBy.get(code) || 0) + 1); failList.push({ pkg, code, name: failName(code) }); });
+    failList.sort((x, y) => x.code - y.code || x.pkg.localeCompare(y.pkg));
     return {
-      total: Math.max(0, info.total - a.late), reviewed: a.n, left: info.left.size, doing, partial, abnormal: a.abnormal,
+      total: Math.max(0, info.total - a.late - failList.length), reviewed: a.n, left: info.left.size, doing, partial, abnormal: a.abnormal,
+      failed: failList.length, failList: failList.slice(0, CONFIG.ui.leftListMax),
+      failBy: Array.from(failBy.entries()).sort((x, y) => x[0] - y[0]).map((e) => ({ code: e[0], name: failName(e[0]), n: e[1] })),
       // 还没复核的单各应出库日期有几单（按日期从早到晚）；leftNoDate：其中没有应出库时间的
       leftDays: Array.from(byDay.entries()).sort((x, y) => (x[0] < y[0] ? -1 : 1)).map((e) => ({ day: e[0], n: e[1] })), leftNoDate,
       // 查过复核任务之后还是没有任务的包裹数；没查全时不算数
@@ -519,22 +578,26 @@
   }
 
   // 一张拣选单算不算已经复核完：名下每一单要么已复核、要么已取消（用户 2026-12-08 定的）。
-  // 这种拣选单在 WMS 里常常还一直挂着「复核中」（多半是因为有取消的出库单），看板把它当成复核完成，不再显示。
-  // 判断要等反查过出库单、包裹的复核任务也查过：没有还没复核完的包裹了（复核完的、取消的都已经从 left 里拿掉）。
+  // 拣选失败 / 复核失败的出库单是异常单，另外单独处理，不算正常订单的未完成（用户 2026-12-08 定的）：剩下的全是这种，也算复核完。
+  // 这种拣选单在 WMS 里常常还一直挂着「复核中」（多半是因为有取消的、失败的出库单），看板把它当成复核完成，不再显示。
+  // 判断要等反查过出库单、包裹的复核任务也查过：没有还没复核完的包裹了（复核完的、取消的都已经从 left 里拿掉，失败的记在 fail 里）。
   // 有出库单没有包裹号时没法判断，照常显示
   function reviewDone(info) {
     return !!info && info.rows > 0 && info.left.size === 0 && !num(info.noPkg);
   }
 
   // 存进油猴存储的样子：left 按应出库日期分组存成 { 日期: [包裹号…] }（没有应出库时间的日期是空字符串），
-  // 每个复核员存成 [名字, 单数, 第一个, 最后一个]
+  // fail（拣选失败 / 复核失败的，没有就不存）存成 [[包裹号, 状态编码, 应出库日期]…]，每个复核员存成 [名字, 单数, 第一个, 最后一个]
   function packPick(due, info, agg) {
     const a = agg || newAgg();
     const left = {};
-    info.left.forEach((pkg) => { const day = (info.day && info.day.get(pkg)) || ''; (left[day] = left[day] || []).push(pkg); });
+    const dayOf = (pkg) => (info.day && info.day.get(pkg)) || '';
+    info.left.forEach((pkg) => { const day = dayOf(pkg); (left[day] = left[day] || []).push(pkg); });
+    const pkg = { total: info.total, left, cancelled: info.cancelled, noPkg: info.noPkg, rows: info.rows, at: info.at };
+    if (info.fail && info.fail.size) pkg.fail = Array.from(info.fail.entries()).map((e) => [e[0], e[1], dayOf(e[0])]);
     return {
       due: due || null,
-      pkg: { total: info.total, left, cancelled: info.cancelled, noPkg: info.noPkg, rows: info.rows, at: info.at },
+      pkg,
       agg: { n: a.n, abnormal: a.abnormal, first: a.first, last: a.last, late: a.late, people: Array.from(a.people.values()).map((p) => [p.name, p.n, p.first, p.last]) },
     };
   }
@@ -545,9 +608,17 @@
     const k = d.pkg || {};
     // 0.1.2 以前 left 存的是不带日期的数组：那样的记录不知道每一单的应出库日期，当没查过，重查一次
     if (!num(k.at) || !(num(k.rows) > 0) || !k.left || typeof k.left !== 'object' || Array.isArray(k.left)) return null;
-    const info = { total: num(k.total), left: new Set(), day: new Map(), cancelled: num(k.cancelled), noPkg: num(k.noPkg), rows: num(k.rows), at: num(k.at) };
+    const info = { total: num(k.total), left: new Set(), fail: new Map(), day: new Map(), cancelled: num(k.cancelled), noPkg: num(k.noPkg), rows: num(k.rows), at: num(k.at) };
     Object.keys(k.left).forEach((day) => {
       (Array.isArray(k.left[day]) ? k.left[day] : []).forEach((x) => { const pkg = String(x); info.left.add(pkg); info.day.set(pkg, day); });
+    });
+    // 0.3.1 以前没有 fail 这一项：那时失败的出库单都记在 left 里，下次刷新查失败单时会自己挪过来
+    (Array.isArray(k.fail) ? k.fail : []).forEach((x) => {
+      if (!Array.isArray(x) || !x[0] || !num(x[1])) return;
+      const pkg = String(x[0]);
+      if (info.left.has(pkg)) return;
+      info.fail.set(pkg, num(x[1]));
+      info.day.set(pkg, String(x[2] || ''));
     });
     const a = d.agg || {};
     const agg = newAgg();
@@ -560,10 +631,10 @@
       if (!Array.isArray(x) || x[0] == null) return;
       agg.people.set(String(x[0]), { name: String(x[0]), n: num(x[1]), first: num(x[2]), last: num(x[3]) });
     });
-    // 已复核 + 还没复核 + 后来取消 应该正好等于总数；每个复核员的单数加起来应该等于已复核
+    // 已复核 + 还没复核 + 拣选失败 / 复核失败 + 后来取消 应该正好等于总数；每个复核员的单数加起来应该等于已复核
     let byPeople = 0;
     agg.people.forEach((p) => { byPeople += p.n; });
-    if (agg.n + info.left.size + agg.late !== info.total || byPeople !== agg.n) return null;
+    if (agg.n + info.left.size + info.fail.size + agg.late !== info.total || byPeople !== agg.n) return null;
     let due = null;
     const u = d.due;
     if (u && Array.isArray(u.days) && num(u.at)) {
@@ -626,7 +697,7 @@
     const cards = [];
     const old = []; // 建了太久的老单：不显示，只记个数
     const gone = []; // 接口带回来、但状态不在看板范围里的（比如复核完成）
-    const done = []; // WMS 里还是复核中，但每一单都已复核或已取消的：当作复核完成，不显示，只记个数
+    const done = []; // WMS 里还是复核中，但每一单都已复核或已取消的（剩下的只有拣选失败 / 复核失败的异常单也算）：当作复核完成，不显示，只记个数
     (picks || []).forEach((p) => {
       const no = String(p.pick_order_no);
       const st = num(p.pick_order_status);
@@ -637,7 +708,8 @@
       const info = get(m.pkg);
       if (reviewDone(info)) {
         const a = get(m.agg) || newAgg();
-        done.push({ pickNo: no, created, orders: num(p.outbound_order_num), reviewed: a.n, cancelled: num(info.cancelled) + a.late, last: a.last });
+        done.push({ pickNo: no, created, orders: num(p.outbound_order_num), reviewed: a.n, cancelled: num(info.cancelled) + a.late,
+          failed: info.fail ? info.fail.size : 0, last: a.last });
         return;
       }
       cards.push(buildCard(p, nowSec, tz, { due: get(m.due), pkg: info, agg: get(m.agg), live: get(m.live), revAt: get(m.revAt), rvt: get(m.rvt), det: m.det }));
@@ -775,6 +847,38 @@
     return { list, calls, total: total || seen.size, complete: seen.size >= total };
   }
 
+  // 全仓现在是「拣选失败 / 复核失败」的出库单：不带拣选单号、只按状态筛，翻页拉完。
+  // 返回 map：包裹号 → 状态编码（接口万一带回了别的状态的单、已取消的、没有包裹号的，都不要）；
+  // complete：是不是拉全了——没拉全时不能把「没在名单里」当成「已经不是失败了」
+  async function collectFailed(fetchPage, failCodes, cancelCodes) {
+    const size = CONFIG.pkg.pageSize;
+    const seen = new Set();
+    const map = new Map();
+    let pages = 1;
+    let total = 0;
+    let calls = 0;
+    for (let page = 1; page <= pages && page <= CONFIG.pkg.failMaxPages; page++) {
+      const data = await fetchPage({ status: Array.from(failCodes), pagination: { page, size } });
+      calls++;
+      const rows = (data.data && data.data.list) || data.list || [];
+      const pg = data.pagination || {};
+      total = num(pg.total) || total;
+      const known = num(pg.total_page) || (total ? Math.ceil(total / size) : 0);
+      pages = known || (rows.length >= size ? page + 1 : page);
+      rows.forEach((o) => {
+        const key = o.consignment_order_no || (page + ':' + seen.size);
+        if (seen.has(key)) return;
+        seen.add(key);
+        const code = failCode(o, failCodes);
+        const pkg = String(o.pkg_no || '').trim();
+        if (!code || !pkg || isCancelled(o, cancelCodes)) return;
+        map.set(pkg, code);
+      });
+      if (!rows.length) break;
+    }
+    return { map, calls, rows: seen.size, total: total || seen.size, complete: seen.size >= total };
+  }
+
   // ---------- 要播报的异常（给定时播报用） ----------
 
   // 看板上的卡片 → 现在有哪些异常。每条：{ key, type, pickNo, text }
@@ -815,7 +919,7 @@
   if (!IN_PAGE) {
     module.exports = { buildAlerts, VERSION, CONFIG, STATUS, SHOWN, PICK_STATUS, buildBoard, buildCard, cardVisible, collectPicks, collectTasks, collectOrders,
       pkgList, pkgInfo, dueSummary, dueKeys, DUE_NONE, bestByPkg, newAgg, foldDone, foldBatch, reviewSummary, reviewDone, liteRv, taskSig, detailSummary, collectDetail, reviewTime, reviewGroups, leftDesc, packPick, unpackPick,
-      isCancelled, lite, sowModeOf, dayKey, taskWindow, fmtTime, fmtShort, durText, tieTimes };
+      isCancelled, failCode, applyFailed, collectFailed, lite, sowModeOf, dayKey, taskWindow, fmtTime, fmtShort, durText, tieTimes };
     return;
   }
 
@@ -1128,6 +1232,8 @@
     pkgErr: new Map(), lastError: null,
     // 接口连着报错后暂停查询：{ until, text }；WMS 要求滑块验证时是 { until: Infinity, text, verify: true }，一直停到人重新勾选
     pkgPause: null,
+    // 最近一次查「拣选失败 / 复核失败的出库单」：{ at, n: 名单里几个包裹, rows, total, complete }，还没查成过是 null
+    failed: null,
     // due：选中的应出库日期（'2026-12-05' 这样的日期，或 DUE_NONE = 未查到），空 = 全部
     filter: { status: new Set(), due: new Set(), q: '' },
     prefs: { auto: 0, showRev: true, collapsed: [] },
@@ -1280,7 +1386,7 @@
   function dueEl(c, tz, today) {
     const row = el('div', 'due');
     const lab = el('span', 'lab', '未复核');
-    lab.title = '还没复核的单按应出库日期分：一个日期一格。已经复核完的、已取消的不算';
+    lab.title = '还没复核的单按应出库日期分：一个日期一格。已经复核完的、已取消的不算；拣选失败 / 复核失败的异常单也不算';
     row.append(lab);
     const d = c.due;
     const r = c.review;
@@ -1304,6 +1410,15 @@
     // 复核任务这一轮还没查全：这里是上次查到的数，实际没复核的可能更少
     if (!r.queried && r.left) row.append(el('span', 'muted', '（复核任务待查，实际可能更少）'));
     if (r.cancelled) row.append(el('span', 'muted', '另有已取消 ' + r.cancelled + ' 单不计'));
+    // 拣选失败 / 复核失败的出库单是异常单，另外单独处理，不算未复核（用户 2026-12-08 定的）。鼠标悬停能看到是哪些包裹
+    if (r.failed) {
+      const fl = el('span', 'muted fl', '另有' + r.failBy.map((x) => x.name + ' ' + x.n + ' 单').join('、') + '不计');
+      fl.title = '出库单是拣选失败 / 复核失败的是异常单，另外单独处理，不算未复核、也不算进总单数（包裹号  出库单状态）' +
+        (r.failed > r.failList.length ? '，只列前 ' + r.failList.length + ' 个' : '') + '：\n' +
+        r.failList.map((x) => x.pkg + '  ' + x.name).join('\n') +
+        '\n这些单处理好、不再是失败状态之后，下次刷新会重新按正常单算';
+      row.append(fl);
+    }
     row.append(relookEl(r.at, tz, c.pickNo));
     return row;
   }
@@ -1380,7 +1495,7 @@
     if (r.noTask) notes.push('有 ' + r.noTask + ' 个包裹还没有复核任务');
     if (r.noPkg) notes.push('有 ' + r.noPkg + ' 张出库单没有包裹号');
     if (!r.rows) notes.push(c.orders ? '没查到出库单（拣选单上写着 ' + c.orders + ' 单）' : '没有出库单');
-    else if (r.total + r.cancelled + r.noPkg !== c.orders) notes.push('拣选单上写着 ' + c.orders + ' 单，查到 ' + (r.total + r.cancelled + r.noPkg) + ' 张出库单');
+    else if (r.total + r.failed + r.cancelled + r.noPkg !== c.orders) notes.push('拣选单上写着 ' + c.orders + ' 单，查到 ' + (r.total + r.failed + r.cancelled + r.noPkg) + ' 张出库单');
     if (notes.length) frag.append(el('div', 'foot', notes.join(' · ')));
     return frag;
   }
@@ -1558,7 +1673,7 @@
     const toggle = (k) => { if (f.has(k)) f.delete(k); else f.add(k); render(); };
     const today = dayKey(b.nowSec, b.tz);
     const dueHint = el('span', 'hint', '未复核 · 按应出库日期');
-    dueHint.title = '后面每个标签的数是这一天应出库、现在还没复核的单数。已经复核完的不算';
+    dueHint.title = '后面每个标签的数是这一天应出库、现在还没复核的单数。已经复核完的不算；拣选失败 / 复核失败的异常单也不算';
     dueChips.append(dueHint);
     const all = el('span', 'chip dc' + (f.size ? '' : ' on'), '全部 ');
     all.append(numEl(allOrders));
@@ -1603,9 +1718,10 @@
     shown.textContent = (list.length === b.total ? '共 ' + b.total + ' 张拣选单 · ' + b.orders + ' 单' : '显示 ' + list.length + ' / ' + b.total + ' 张') +
       (b.known ? ' · 已复核 ' + b.reviewed + ' / ' + b.reviewTotal + ' 单' : '') +
       (hidden.length ? '，另 ' + hidden.join('、') + '未显示' : '');
-    shown.title = (b.known ? '「已复核 ' + b.reviewed + ' / ' + b.reviewTotal + ' 单」是查到了复核明细的 ' + b.known + ' 张拣选单合起来的数（已取消的不计）\n' : '') +
-      (b.done.length ? '每一单都已复核或已取消的拣选单当作复核完成，不显示（WMS 里它们还是「复核中」）：\n' +
+    shown.title = (b.known ? '「已复核 ' + b.reviewed + ' / ' + b.reviewTotal + ' 单」是查到了复核明细的 ' + b.known + ' 张拣选单合起来的数（已取消的、拣选失败 / 复核失败的不计）\n' : '') +
+      (b.done.length ? '每一单都已复核或已取消的拣选单当作复核完成，不显示（WMS 里它们还是「复核中」；拣选失败 / 复核失败的异常单不算未复核）：\n' +
         b.done.map((o) => o.pickNo + '（已复核 ' + o.reviewed + ' 单' + (o.cancelled ? '、已取消 ' + o.cancelled + ' 单' : '') +
+          (o.failed ? '、拣选失败 / 复核失败 ' + o.failed + ' 单' : '') +
           (o.last ? '，最后一个 ' + fmtTime(o.last, d.tz) + ' 复核完' : '') + '）').join('\n') + '\n' : '') +
       (b.old.length ? '建了超过 ' + CONFIG.pick.maxAgeDays + ' 天、还停在复核中的拣选单不显示：\n' +
         b.old.map((o) => o.pickNo + '（' + fmtTime(o.created, d.tz) + ' 建，' + o.orders + ' 单）').join('\n') : '');
@@ -1678,10 +1794,54 @@
     const at = Date.now();
     const codes = cancelStatusCodes();
     state.due.set(pickNo, Object.assign(dueSummary(list, tz, codes), { at }));
-    state.pkg.set(pickNo, pkgInfo(list, codes, at, tz));
+    // 反查这一刻出库单已经是拣选失败 / 复核失败的，直接记成失败，不进「未复核」
+    state.pkg.set(pickNo, pkgInfo(list, codes, at, tz, failStatusCodes()));
     state.agg.delete(pickNo);
     state.live.delete(pickNo);
     state.revAt.delete(pickNo);
+  }
+
+  const failStatusCodes = () => new Set((CONFIG.pkg.failStatus || []).map(num).filter(Boolean));
+
+  // 查全仓现在是拣选失败 / 复核失败的出库单（1 个请求），对到记着的每张拣选单上：失败的包裹从「未复核」里拿出来，
+  // 已经不是失败的放回去。看板判成复核完、没显示的拣选单也一起对（它剩下的失败单要是处理好了又成了正常单，会重新显示出来）。
+  // force：手动点的「刷新」，不管上次是多久之前查的。没查成（报错 / 滑块验证）时沿用上一次的结果，不影响后面的步骤
+  async function syncFailed(run, call, progress, stats, force) {
+    const codes = failStatusCodes();
+    if (!codes.size) return;
+    const p = state.pkgPause;
+    if (p && Date.now() < p.until) { stats.failSkip = true; return; }
+    const every = num(CONFIG.pkg.failEveryMinutes) * 60000;
+    if (!force && state.failed && Date.now() - state.failed.at < every) return;
+    progress('拣选失败 / 复核失败的出库单');
+    const before = run.calls;
+    let res;
+    try {
+      res = await collectFailed((body) => call(CONFIG.pkg.apiPath, body, { 'agw-js-conv': 'str' }), codes, cancelStatusCodes());
+    } catch (err) {
+      stats.failCalls += run.calls - before;
+      // 登录失效、断网这类照旧整个停下；接口有返回、只是返回的是错误（包括要求滑块验证）时记下来，后面的照常查
+      if (!err || err.code !== 'API') throw err;
+      state.lastError = { at: Date.now(), step: run.step, path: err.path, code: err.apiCode, text: err.detail, raw: err.raw, picks: [] };
+      // 和反查出库单是同一个接口：要求滑块验证时一起停，等人做完验证、把勾去掉再勾上
+      if (err.verify) state.pkgPause = { until: Infinity, text: err.detail, verify: true };
+      else stats.failErr = err.detail;
+      return;
+    }
+    stats.failCalls += run.calls - before;
+    if (!res.complete) stats.failPartial = res.total;
+    let moved = 0;
+    state.pkg.forEach((info, no) => {
+      const n = applyFailed(info, res.map, !res.complete);
+      if (!n) return;
+      moved += n;
+      const live = state.live.get(no);
+      if (live) info.fail.forEach((code, pkg) => live.delete(pkg));
+    });
+    state.failed = { at: Date.now(), n: res.map.size, rows: res.rows, total: res.total, complete: res.complete };
+    if (moved) saveStores();
+    rebuild();
+    render();
   }
 
   // 查这几张拣选单还没复核完的包裹的复核任务：不分拣选单凑成 100 个一批，查回来一批记一批。
@@ -1805,8 +1965,8 @@
     return ok;
   }
 
-  // 一次刷新：先出卡片，再补复核明细（查到一张更新一张）
-  async function start() {
+  // 一次刷新：先出卡片，再补复核明细（查到一张更新一张）。manual：是人点的「刷新」（拣选失败 / 复核失败的出库单每次都查）
+  async function start(manual) {
     if (state.run) return;
     const run = { cancelled: false, calls: 0, step: '' };
     state.run = run;
@@ -1839,7 +1999,8 @@
       const errTtl = CONFIG.errorRetryMinutes * 60000;
       const erredLately = (no) => { const e = state.pkgErr.get(no); return !!e && Date.now() - e.at < errTtl; };
       const paused = () => { const p = state.pkgPause; if (p && Date.now() >= p.until) state.pkgPause = null; return state.pkgPause; };
-      const stats = { pkgCalls: 0, pkgDone: 0, pkgLeft: 0, pkgPartial: 0, revCalls: 0, revLeft: 0, revMissing: 0, revFail: '', rvtCalls: 0, rvtLeft: 0, rvtMissing: 0, rvtFail: '', detCalls: 0, detDone: 0, detLeft: 0, detFail: '' };
+      const stats = { pkgCalls: 0, pkgDone: 0, pkgLeft: 0, pkgPartial: 0, revCalls: 0, revLeft: 0, revMissing: 0, revFail: '', rvtCalls: 0, rvtLeft: 0, rvtMissing: 0, rvtFail: '', detCalls: 0, detDone: 0, detLeft: 0, detFail: '',
+        failCalls: 0, failErr: '', failPartial: 0, failSkip: false };
       const pkgFail = { picks: [], text: '', streak: 0, skipped: 0, verify: false };
 
       if (state.prefs.showRev) {
@@ -1847,6 +2008,8 @@
         const emptyTtl = CONFIG.pkg.emptyRecheckMinutes * 60000;
         const hasInfo = (no) => { const i = state.pkg.get(no); return !!i && i.rows > 0; };
         const needLookup = (no) => { const i = state.pkg.get(no); return !i || (i.rows === 0 && Date.now() - i.at >= emptyTtl); };
+        // ⓪ 拣选失败 / 复核失败的出库单：全仓一起查（1 个请求），失败的不算未复核。放在最前面，后面就不用再为它们查复核任务了
+        await syncFailed(run, call, progress, stats, manual === true);
         // ① 之前反查过出库单的拣选单：只查它们还没复核完的包裹，不分拣选单凑成 100 个一批
         const have = state.board.cards.filter((c) => hasInfo(c.pickNo)).map((c) => c.pickNo);
         let revOk = true;
@@ -1912,6 +2075,7 @@
 
       const b = state.board;
       const extra = [];
+      if (stats.failCalls) extra.push(stats.failCalls + ' 个查拣选失败 / 复核失败的出库单');
       if (stats.pkgCalls) extra.push(stats.pkgCalls + ' 个反查 ' + (stats.pkgDone + pkgFail.picks.length) + ' 张拣选单的出库单');
       if (stats.revCalls) extra.push(stats.revCalls + ' 个按包裹查复核记录');
       if (stats.rvtCalls) extra.push(stats.rvtCalls + ' 个查出库复核任务');
@@ -1919,9 +2083,18 @@
       let msg = '刷新完成（' + fmtClock(data.asOf, data.tz) + '）：复核中的一单多拣选单 ' + b.total + ' 张、共 ' + b.orders + ' 单（待复核 ' + b.counts.waitreview + ' 张、复核中 ' +
         b.counts.reviewing + ' 张）' + (b.known ? '，查到复核明细的 ' + b.known + ' 张里已复核 ' + b.reviewed + ' / ' + b.reviewTotal + ' 单' : '') +
         '，发了 ' + run.calls + ' 个 WMS 请求' + (extra.length ? '（其中 ' + extra.join('、') + '）' : '') + '。';
+      // 拣选失败 / 复核失败的异常单：显示着的卡片上的 + 判成复核完没显示的那些拣选单里的
+      const failShown = b.cards.reduce((n, c) => n + (c.review ? c.review.failed : 0), 0);
+      const failHidden = b.done.reduce((n, x) => n + num(x.failed), 0);
+      if (failShown + failHidden) {
+        msg += '拣选失败 / 复核失败的异常单 ' + (failShown + failHidden) + ' 单没算进未复核' +
+          (failHidden ? '（其中 ' + failHidden + ' 单在没显示的拣选单里）' : '') + '。';
+      }
       if (b.done.length) msg += '另有 ' + b.done.length + ' 张每一单都已复核或已取消（WMS 里还是「复核中」），当作复核完成没有显示。';
       if (b.old.length) msg += '另有 ' + b.old.length + ' 张建了超过 ' + CONFIG.pick.maxAgeDays + ' 天的老单没有显示。';
       const notes = [];
+      if (stats.failErr) notes.push('拣选失败 / 复核失败的出库单这次没查到（WMS 返回错误：' + stats.failErr + '），沿用上一次查到的；没查到过的话，这两种单会先算在未复核里');
+      if (stats.failPartial) notes.push('拣选失败 / 复核失败的出库单有 ' + stats.failPartial + ' 张，只拉了前 ' + (CONFIG.pkg.failMaxPages * CONFIG.pkg.pageSize) + ' 张，个别失败单可能还算在未复核里');
       if (pkgFail.picks.length && !pkgFail.verify) {
         notes.push('有 ' + pkgFail.picks.length + ' 张拣选单的出库单没查到（应出库日期 / 复核明细出不来），WMS 返回错误：' + pkgFail.text + '（' + pkgFail.picks.slice(0, 3).join('、') + (pkgFail.picks.length > 3 ? ' 等' : '') + '）' +
           (pkgFail.streak >= CONFIG.failStreak ? '，连着 ' + CONFIG.failStreak + ' 张都报错' + (pkgFail.skipped > 0 ? '，剩下 ' + pkgFail.skipped + ' 张这次没再查' : '') :
@@ -1929,7 +2102,10 @@
       }
       const p = state.pkgPause;
       if (p && state.prefs.showRev) {
-        if (p.verify) notes.push(verifyText(p.text) + (pkgFail.skipped > 0 ? '（这次还有 ' + pkgFail.skipped + ' 张没查）' : '') + '；已经查过的卡片不受影响');
+        if (p.verify) {
+          notes.push(verifyText(p.text) + (pkgFail.skipped > 0 ? '（这次还有 ' + pkgFail.skipped + ' 张没查）' : '') + '；已经查过的卡片不受影响' +
+            (failStatusCodes().size ? '（拣选失败 / 复核失败的出库单也是查这个接口，这期间沿用上一次查到的）' : ''));
+        }
         else {
           notes.push('反查出库单的接口现在不通（WMS 返回错误：' + p.text + '），先停查到 ' + fmtClock(Math.floor(p.until / 1000), data.tz).slice(0, 5) +
             '，这期间刷新不再查它；想马上重试，把上面「查复核明细」的勾去掉再勾上，然后点刷新');
@@ -2012,7 +2188,7 @@
         (complete ? '' : '，出库单没拉全，单数可能偏少') + (stats.revFail ? '，复核任务没查全，WMS 返回错误：' + stats.revFail : '') +
         (stats.rvtFail ? '，出库复核任务没查到，WMS 返回错误：' + stats.rvtFail : '') +
         (stats.revMissing > 0 ? '，复核任务可能漏了 ' + stats.revMissing + ' 条' : '') +
-        (finished ? '。这一张每一单都已复核或已取消，当作复核完成，不再显示' : '') + '。其他卡片没动，要更新点「刷新」。');
+        (finished ? '。这一张每一单都已复核或已取消（拣选失败 / 复核失败的异常单不算），当作复核完成，不再显示' : '') + '。其他卡片没动，要更新点「刷新」。');
     } catch (err) {
       const cancelled = err && err.code === 'CANCELLED';
       if (err && err.code === 'API') {
@@ -2072,7 +2248,7 @@
     ov.classList.add('on');
     whEl.textContent = stored('WAREHOUSE_NAME');
     // 第一次打开直接查；之后再打开先显示上次结果，要新数据点「刷新」
-    if (!state.board && !state.run) start();
+    if (!state.board && !state.run) start(true);
     else scheduleAuto();
   }
 
@@ -2083,7 +2259,7 @@
 
   tab.addEventListener('click', open);
   closeBtn.addEventListener('click', close);
-  runBtn.addEventListener('click', () => { state.autoHold = false; start(); });
+  runBtn.addEventListener('click', () => { state.autoHold = false; start(true); });
   stopBtn.addEventListener('click', () => { if (state.run) { state.run.cancelled = true; setStatus('loading', '正在停止…'); } });
   autoSel.addEventListener('change', () => { state.prefs.auto = num(autoSel.value); savePrefs(); scheduleAuto(); if (state.board) render(); });
   qInput.addEventListener('input', () => { state.filter.q = qInput.value; render(); });
@@ -2101,6 +2277,7 @@
     version: VERSION,
     open, close, refresh: start, lookupOne, loadDetails,
     getBoard: () => state.board,
+    getFailed: () => state.failed, // 最近一次查拣选失败 / 复核失败的出库单：什么时候查的、名单里几个包裹、拉全了没有
     getData: () => state.data,
     getLastError: () => state.lastError, // 最近一次 WMS 报错：哪一步、哪个接口、编码、原话和原始返回
     setFilter: (f) => {
