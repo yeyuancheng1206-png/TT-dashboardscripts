@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTP WMS 一单一看板
 // @namespace    yqn.ttp.singleboard
-// @version      0.2.2
+// @version      0.2.3
 // @description  在 TikTok WMS 页面内看单品单件（一单一）拣选单的拣货和复核进度：一张拣选单一张卡片，写共多少单；还没拣完的写已拣多少单；复核中的写已复核多少单、每个复核员复核了多少、第一个到最后一个包裹用了多久；带各应出库日期的出库单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-single-board.user.js
@@ -80,6 +80,18 @@
     // 脚本在后台发请求，弹不出滑块，也不该替人过验证：遇到它就立刻停查这一项、不自动重试，等人做完验证、把勾去掉再勾上才接着查
     verifyCodes: ['10000'],
     timeoutMs: 60000,
+    // 定时播报用的异常口径。2026-12-08 试验版：下面这些数是我先定的，等用户按实际情况改。
+    // 生产异常 = 卡在某一步太久；UPH 异常 = 每小时做的单数太低（干的时间太短的不算，免得刚开工就报）
+    alert: {
+      waitpickMinutes: 60, // 待拣选：建了这么久还没开始拣
+      pickingMinutes: 60, // 拣选中：开始拣了这么久还没拣完
+      pickedMinutes: 30, // 已拣选：拣完这么久还没开始复核
+      stallMinutes: 15, // 复核中：这么久没有新复核完的单
+      pickUph: 100, // 拣选：每小时拣的单数低于这个数
+      reviewUph: 60, // 复核：某个复核员每小时复核的单数低于这个数
+      minMinutes: 10, // 算 UPH 至少要干了这么久
+      activeMinutes: 30, // 复核员这么久没有新复核完的单，就当他已经不在这张单上了，不再算他的 UPH
+    },
     autoMinutes: [0, 1, 3, 5], // 自动刷新可选的间隔，0 = 关
     bizType: 'FBT',
     fallbackCountry: 'US',
@@ -517,8 +529,47 @@
     return { list, calls, total: total || seen.size, complete: seen.size >= total };
   }
 
+  // ---------- 要播报的异常（给定时播报用） ----------
+
+  // 看板上的卡片 → 现在有哪些异常。每条：{ key, type, pickNo, text }
+  //   key：固定编号，同一件事每一轮算出来都一样，播报程序靠它认出「上一轮报过了」
+  //   type：'prod' 生产异常（卡在某一步太久）/ 'uph' UPH 异常（每小时做的量太低）——分这两类是用户 2026-12-08 定的
+  // 具体口径和数在 CONFIG.alert 里
+  function buildAlerts(cards, nowSec, a) {
+    const out = [];
+    (cards || []).forEach((c) => {
+      const add = (type, code, text, who) => out.push({ key: type + '|' + code + '|' + c.pickNo + (who ? '|' + who : ''), type, pickNo: c.pickNo,
+        text: c.pickNo + '（' + c.orders + ' 单）' + text });
+      const over = (minutes) => c.waited > minutes * 60;
+      if (c.status === 'waitpick' && over(a.waitpickMinutes)) add('prod', 'waitpick', '建了 ' + durText(c.waited) + ' 还没开始拣');
+      if (c.status === 'picking') {
+        const who = c.pickers.length ? '，拣选员 ' + c.pickers.join('、') : '';
+        if (over(a.pickingMinutes)) add('prod', 'picking', '拣了 ' + durText(c.waited) + ' 还没拣完，已拣 ' + c.picked + ' 单' + who);
+        // 已经按「拣了太久」报了的，不再报一条 UPH 低：那是卡住了，不是拣得慢
+        if (c.pickSec >= a.minMinutes * 60 && !over(a.pickingMinutes)) {
+          const uph = c.picked / (c.pickSec / 3600);
+          if (uph < a.pickUph) add('uph', 'pick', '拣选 ' + durText(c.pickSec) + ' 拣了 ' + c.picked + ' 单，每小时 ' + Math.round(uph) + ' 单（低于 ' + a.pickUph + '）' + who);
+        }
+      }
+      if (c.status === 'picked' && over(a.pickedMinutes)) add('prod', 'picked', '拣完 ' + durText(c.waited) + ' 还没开始复核');
+      // 复核明细没查（没勾「查复核明细」，或还没查到）的看不出来，不报
+      const r = c.status === 'reviewing' ? c.review : null;
+      if (r && r.queried) {
+        // 多久没有新复核完的单：有复核完的从最后一个算起，一个都没有的从开始复核算起
+        const idle = r.last ? r.sinceLast : c.waited;
+        if (r.left > 0 && idle > a.stallMinutes * 60) add('prod', 'stall', '复核到 ' + r.reviewed + ' / ' + r.total + ' 单，已经 ' + durText(idle) + ' 没有新复核完的');
+        r.people.forEach((p) => {
+          if (p.span < a.minMinutes * 60 || nowSec - p.last > a.activeMinutes * 60) return;
+          const uph = p.n / (p.span / 3600);
+          if (uph < a.reviewUph) add('uph', 'review', '复核员 ' + p.name + ' ' + durText(p.span) + ' 复核 ' + p.n + ' 单，每小时 ' + Math.round(uph) + ' 单（低于 ' + a.reviewUph + '）', p.name);
+        });
+      }
+    });
+    return out;
+  }
+
   if (!IN_PAGE) {
-    module.exports = { CONFIG, STATUS, SHOWN, PICK_STATUS, buildBoard, buildCard, cardVisible, collectPicks, collectTasks, collectOrders,
+    module.exports = { buildAlerts, CONFIG, STATUS, SHOWN, PICK_STATUS, buildBoard, buildCard, cardVisible, collectPicks, collectTasks, collectOrders,
       pkgList, dueSummary, dueKeys, DUE_NONE, bestByPkg, reviewSummary, isCancelled, lite, dayKey, taskWindow, fmtTime, fmtShort, durText, tieTimes };
     return;
   }
@@ -637,7 +688,12 @@
     });
   }
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // 平时就是普通定时器。定时播报来读卡片的那一趟（它在页面里执行一段读卡片的脚本）会临时换成它自己放在 Worker 里的计时：
+  // 那个标签页在后台，页面自己的定时器会被浏览器压慢，两次请求之间的等待会被拖得很长
+  const sleep = (ms) => {
+    const w = PAGE && PAGE.__ttpBoards;
+    return w && typeof w.sleep === 'function' ? w.sleep(ms) : new Promise((r) => setTimeout(r, ms));
+  };
 
   // 一轮刷新里的 WMS 请求都走这里：一次只发一个、两次之间留间隔、能中途停、有总数上限
   function caller(run) {
@@ -847,6 +903,8 @@
     autoHold: false,
   };
   state.prefs = loadPrefs();
+  // 最近一次整轮刷新的结果，给定时播报看的：{ at, kind: 'ok' | 'warn' | 'err' | 'stop', calls, text, verify, login }
+  const watch = { last: null };
 
   // 反查出库单的结果记在油猴存储里：一张拣选单只反查一次，刷新页面、隔天再开也不重查。
   // 已经不在看板上的拣选单每次刷新都会清掉，所以这两份记录不会越存越多。
@@ -1458,7 +1516,9 @@
       if (data.pickTruncated) notes.push('拣选单太多，只拉了前 ' + (CONFIG.pick.maxPages * CONFIG.pick.pageSize) + ' 张');
       if (b.gone.length) notes.push('接口另外带回了 ' + b.gone.length + ' 张不在看板范围里的拣选单（' + b.gone.slice(0, 3).map((g) => g.pickNo + ' ' + g.statusText).join('、') + '），没有显示');
       if (notes.length) msg += '\n注意：' + notes.join('；') + '。';
-      setStatus(notes.filter((n) => n.indexOf('不在看板范围里') < 0).length ? 'warn' : 'ok', msg);
+      const runKind = notes.filter((n) => n.indexOf('不在看板范围里') < 0).length ? 'warn' : 'ok';
+      setStatus(runKind, msg);
+      watch.last = { at: Date.now(), kind: runKind, calls: run.calls, text: msg.split('\n')[0], verify: false, login: false };
     } catch (err) {
       const cancelled = err && err.code === 'CANCELLED';
       if (err && err.code === 'API') state.lastError = { at: Date.now(), step: run.step, path: err.path, code: err.apiCode, text: err.detail, raw: err.raw, picks: [] };
@@ -1466,6 +1526,8 @@
       if (err && err.verify) state.autoHold = true;
       setStatus(cancelled ? 'idle' : 'err', errorText(err) + (!cancelled && run.step ? '\n出错的那一步：' + run.step + '（已发 ' + run.calls + ' 个请求）' : '') +
         (loaded ? '\n卡片已经是这一次的结果，只是应出库日期 / 复核明细没查完，再点「刷新」会接着查。' : (state.board ? '\n下面仍是上一次的结果。' : '')));
+      watch.last = { at: Date.now(), kind: cancelled ? 'stop' : 'err', calls: run.calls, text: errorText(err), verify: !!(err && err.verify),
+        login: !!err && (err.code === 'HTTP' || err.code === 'PARSE') };
     } finally {
       saveStores(); // 中途出错也把已经查到的出库单结果记下来，下次不用重查
       state.run = null;
@@ -1582,6 +1644,29 @@
       if (state.board) render();
     },
     config: CONFIG,
+  };
+
+  // 登记到页面上，给定时播报用：它每隔一段时间在这个页面里执行一段读卡片的脚本，挨个叫各看板刷新、读出异常卡片，再发到钉钉群。
+  // 没有定时播报时，这只是往页面上多挂了一个没人用的对象
+  const boardReg = PAGE.__ttpBoards || (PAGE.__ttpBoards = { v: 1, members: {} });
+  if (!boardReg.members) boardReg.members = {};
+  boardReg.members.single = {
+    id: 'single', name: '一单一看板',
+    info: () => {
+      // 现在有没有哪一步被 WMS 要求滑块验证：拣选单 / 任务列表（整个刷新停了），或反查出库单那一项
+      const p = state.pkgPause;
+      const verify = state.autoHold ? ((watch.last && watch.last.verify && watch.last.text) || 'WMS 要求做滑块验证')
+        : (p && p.verify ? '反查出库单（应出库日期 / 复核明细）被 WMS 要求做滑块验证（' + p.text + '）' : '');
+      return { open: ov.classList.contains('on'), running: !!state.run, dataAt: state.data ? state.data.asOf * 1000 : 0, tz: state.data ? state.data.tz : '', wh: state.data ? state.data.warehouse || '' : '', verify, last: watch.last };
+    },
+    // 和点「刷新」一样整个刷一遍；这里正在查的时候不插队
+    refresh: async () => { if (state.run) return { busy: true }; await start(); return watch.last; },
+    // 现在有哪些异常卡片要播报：按当前时间把卡片重算一遍再挑（正在查的时候不动卡片，用上一次算好的）
+    alerts: () => {
+      if (!state.data) return [];
+      if (!state.run) rebuild();
+      return state.board ? buildAlerts(state.board.cards, Math.floor(Date.now() / 1000), CONFIG.alert) : [];
+    },
   };
 
   // 挂在 <html> 下而不是 <body> 里，页面框架重绘 body 时不会被带走
