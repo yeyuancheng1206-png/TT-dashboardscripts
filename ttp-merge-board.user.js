@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTP WMS 合流看板
 // @namespace    yqn.ttp.mergeboard
-// @version      0.3.7
+// @version      0.3.8
 // @description  在 TikTok WMS 页面内看还没取消、还没进复核的普通拣选单现在走到哪一步：待拣选（WMS 里的已创建 / 待拣选 / 已分配，卡片上标出是哪一种）、拣选中、已拣选、合流中、合流完成、待播种、播种中；一张拣选单一张卡片，带拣选容器（拣选员、已拣 / 应拣件数、拣选用时）、合流库位和各应出库日期的出库单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-merge-board.user.js
@@ -104,17 +104,13 @@
     // 等人在 WMS 页面上做完验证、把对应的勾去掉再勾上才接着查
     verifyCodes: ['10000'],
     timeoutMs: 60000,
-    // 定时播报用的异常口径。2026-12-08 试验版：下面这些数是我先定的，等用户按实际情况改。
-    // 生产异常 = 卡在合流 / 播种的某一步太久；UPH 异常 = 某个容器每小时拣的件数太低（拣的时间太短的不算）
+    // 卡片上的异常口径（用户 2026-12-09 定的），看板标卡片和定时播报用的是同一套。这里是默认值；页面上方可以改，改了记在这台电脑上。
+    //   生产异常 = 卡片停在现在这个状态超过 blockHours 小时（卡片上「已 X」那个时间）
+    //   UPH 异常 = 某个容器的拣货历时满 minMinutes 分钟、每小时拣的件数低于设定值
     alert: {
-      pickedMinutes: 30, // 已拣选（要合流的单）：拣完这么久合流还没开始
-      mergingMinutes: 30, // 合流中：开始合流这么久还没合完
-      mergedMinutes: 30, // 合流完成：这么久还没移出
-      tosowMinutes: 30, // 待播种：等了这么久还没开始播
-      sowingMinutes: 120, // 播种中：播了这么久还没播完
-      pickUph: 150, // 拣选中：某个容器每小时拣的件数低于这个数
-      minMinutes: 10, // 算 UPH 至少要拣了这么久
-      maxPickMinutes: 120, // 一个容器拣了超过这么久还没拣完的，是挂在那儿没人管，不是拣得慢，不算 UPH 异常
+      pickUph: 110, // 拣货（一单多）：某个容器每小时拣的件数低于这个数就标红
+      blockHours: 2, // 停在一个状态超过这么多小时算生产异常
+      minMinutes: 10, // 历时不到这么多分钟的不算 UPH
     },
     autoMinutes: [0, 1, 3, 5], // 自动刷新可选的间隔，0 = 关
     bizType: 'FBT',
@@ -585,39 +581,54 @@
     return { by, calls, total: total || seen.size, complete: seen.size >= total };
   }
 
-  // ---------- 要播报的异常（给定时播报用） ----------
+  // ---------- 卡片上的异常（看板标卡片、定时播报都用这一套） ----------
 
-  // 看板上的卡片 → 现在有哪些异常。每条：{ key, type, pickNo, text }
+  // 历时满 minMinutes 分钟才算每小时做多少；不到的返回 null（不算）
+  function uphOf(qty, sec, minMinutes) {
+    return sec > 0 && sec >= minMinutes * 60 ? qty / (sec / 3600) : null;
+  }
+
+  // 一张卡片上的异常。口径是用户 2026-12-09 定的，数在 a 里（CONFIG.alert 是默认值，页面上方可以改）：
+  //   生产异常 prod = 卡片停在现在这个状态超过 a.blockHours 小时。
+  //     「已拣选」又明确不用合流的单（无需播种的、只有一个容器的）不算：它拣完本来就停在这一步，不是卡在合流上（这一条是我定的）
+  //   UPH 异常 = 某个容器每小时拣的件数低于设定值：已拣件数 ÷ 拣选用时（从开始拣选算起，拣完的算到完成、还在拣的算到现在）
+  // 返回 { prod, boxes: 容器号 → { uph, low }, uph: 有没有容器偏低 }
+  function cardFlags(c, a) {
+    const boxes = new Map();
+    (c.containers || []).forEach((b) => {
+      const k = b.pick;
+      if (!k) return;
+      const u = uphOf(k.picked, k.sec, a.minMinutes);
+      if (u != null) boxes.set(b.code, { uph: u, low: u < a.pickUph });
+    });
+    let low = false;
+    boxes.forEach((x) => { if (x.low) low = true; });
+    return { prod: c.waited > a.blockHours * 3600 && !(c.status === 'picked' && c.needMerge === false), boxes, uph: low };
+  }
+
+  // 看板上的卡片 → 现在有哪些异常，给定时播报用。每条：{ key, type, pickNo, text }
   //   key：固定编号，同一件事每一轮算出来都一样，播报程序靠它认出「上一轮报过了」
-  //   type：'prod' 生产异常（卡在某一步太久）/ 'uph' UPH 异常（每小时做的量太低）——分这两类是用户 2026-12-08 定的
-  // 具体口径和数在 CONFIG.alert 里
+  //   type：'prod' 生产异常 / 'uph' UPH 异常
   function buildAlerts(cards, nowSec, a) {
     const out = [];
-    const limit = { picked: a.pickedMinutes, merging: a.mergingMinutes, merged: a.mergedMinutes, tosow: a.tosowMinutes, sowing: a.sowingMinutes };
-    const say = { picked: '拣完 {t} 合流还没开始', merging: '合流了 {t} 还没合完', merged: '合流完成 {t} 还没移出', tosow: '等播种已经 {t}', sowing: '播种了 {t} 还没播完' };
     (cards || []).forEach((c) => {
+      const f = cardFlags(c, a);
       const add = (type, code, text, who) => out.push({ key: type + '|' + code + '|' + c.pickNo + (who ? '|' + who : ''), type, pickNo: c.pickNo,
         text: c.pickNo + '（' + c.orders + ' 单）' + text });
-      const m = limit[c.status];
-      // 已拣选：不用合流的单（无需播种的、只有一个容器的）拣完就停在这一步，不算卡住；看不出要不要合流的也不报
-      if (m && c.waited > m * 60 && !(c.status === 'picked' && c.needMerge !== true)) {
-        add('prod', c.status, say[c.status].replace('{t}', durText(c.waited)) + (c.rb ? '，合流库位 ' + c.rb : ''));
-      }
-      if (c.status !== 'picking') return;
-      c.containers.forEach((box) => {
-        const p = box.pick;
-        if (!p || p.state !== 'doing' || p.sec < a.minMinutes * 60 || p.sec > a.maxPickMinutes * 60) return;
-        const uph = p.picked / (p.sec / 3600);
-        if (uph < a.pickUph) {
-          add('uph', 'pick', '容器 ' + box.code + (p.picker ? '（' + p.picker + '）' : '') + ' 拣了 ' + durText(p.sec) + '，' + p.picked + ' / ' + p.expect + ' 件，每小时 ' + Math.round(uph) + ' 件（低于 ' + a.pickUph + '）', box.code);
-        }
+      if (f.prod) add('prod', c.status, c.statusText + '已 ' + durText(c.waited) + '（超过 ' + a.blockHours + ' 小时）' + (c.rb ? '，合流库位 ' + c.rb : ''));
+      (c.containers || []).forEach((b) => {
+        const x = f.boxes.get(b.code);
+        if (!x || !x.low) return;
+        const k = b.pick;
+        add('uph', 'pick', '容器 ' + b.code + (k.picker ? '（' + k.picker + '）' : '') + ' 拣了 ' + durText(k.sec) + '，' + k.picked + ' / ' + k.expect + ' 件，每小时 ' +
+          Math.round(x.uph) + ' 件（低于 ' + a.pickUph + '）', b.code);
       });
     });
     return out;
   }
 
   if (!IN_PAGE) {
-    module.exports = { buildAlerts, CONFIG, STATUS, PRE_PICK, buildBoard, buildCard, cardVisible, collectPicks, collectTasks, collectDue, dueSummary, isCancelled, dayKey,
+    module.exports = { buildAlerts, cardFlags, uphOf, CONFIG, STATUS, PRE_PICK, buildBoard, buildCard, cardVisible, collectPicks, collectTasks, collectDue, dueSummary, isCancelled, dayKey,
       rbTarget, rbOf, sowModeOf, taskWindow, localToEpoch, fmtTime, durText, tieTimes };
     return;
   }
@@ -924,6 +935,21 @@
     '  display: flex; flex-direction: column; gap: 7px; min-width: 0; }',
     // 还没开始拣的卡片用虚线边，一眼和已经在作业的分开
     '.pc.notyet { border-style: dashed; border-left-style: solid; }',
+    // 异常卡片：醒目的红框，右上角标出是生产异常还是 UPH 异常（用户 2026-12-09 要的）
+    '.pc.alert { border: 2px solid #e0241b; border-left: 6px solid var(--c); box-shadow: 0 0 0 3px rgba(224, 36, 27, 0.22); }',
+    '.ab { margin-left: auto; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 700; color: #fff; white-space: nowrap; }',
+    '.ab.t-prod { background: #e0241b; }',
+    '.ab.t-uph { background: #b4470a; }',
+    '.ab + .ab, .ab + .sub, .ab + .badge { margin-left: 0; }',
+    '.uph { font-variant-numeric: tabular-nums; font-weight: 600; color: #4e5969; white-space: nowrap; text-align: right; }',
+    '.uph.low { color: #e0241b; font-weight: 700; }',
+    '.line .red { color: #e0241b; font-weight: 700; }',
+    '.bar.cfg { gap: 6px; color: #4e5969; }',
+    '.bar.cfg .cl { display: inline; padding: 0; border: 0; font-weight: 600; color: #1d2129; margin-right: 4px; }',
+    '.bar.cfg input[type=number] { width: 62px; padding: 4px 6px; border: 1px solid #c9cdd4; border-radius: 6px; font-size: 13px; text-align: right; background: #fff; color: #1d2129; }',
+    '.bar.cfg .lk { color: #1d6fe0; cursor: pointer; text-decoration: underline; margin-left: 6px; }',
+    '.bar.cfg .n-prod { color: #e0241b; font-weight: 700; }',
+    '.bar.cfg .n-uph { color: #b4470a; font-weight: 700; }',
     '.ph { display: flex; align-items: center; gap: 8px; }',
     '.no { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }',
     '.no .pre { color: #86909c; font-weight: 400; font-size: 12px; }',
@@ -956,7 +982,7 @@
     '.prog { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: #4e5969; }',
     '.prog b { color: #1d2129; font-variant-numeric: tabular-nums; }',
     // 拣选容器一行一个，五列对齐：容器号 / 拣选员 / 已拣 ÷ 应拣件数 / 拣选用时 / 容器在哪一步。拣选员那一列吃剩下的宽度，放不下就省略
-    '.cl { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto; gap: 4px 10px; padding-top: 7px; border-top: 1px dashed var(--bd); }',
+    '.cl { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto auto; gap: 4px 10px; padding-top: 7px; border-top: 1px dashed var(--bd); }',
     '.cl .lab, .cl .idle { grid-column: 1 / -1; font-size: 12px; color: #86909c; }',
     // 容器那一行圆点和文字的颜色跟着容器自己在哪一步，不跟卡片
     '.cc { --k: #a9aeb8; grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-items: center; padding: 3px 8px; border-radius: 6px;',
@@ -1007,7 +1033,14 @@
     try { raw = gm.get ? gm.get(PREFS_KEY, '') : (localStorage.getItem(PREFS_KEY) || ''); } catch (e) { /* 读不到就用默认 */ }
     let saved = {};
     try { saved = JSON.parse(raw || '{}') || {}; } catch (e) { /* 存坏了就用默认 */ }
-    return { auto: CONFIG.autoMinutes.indexOf(num(saved.auto)) >= 0 ? num(saved.auto) : 0, showRb: saved.showRb !== false, showDue: saved.showDue !== false };
+    return { auto: CONFIG.autoMinutes.indexOf(num(saved.auto)) >= 0 ? num(saved.auto) : 0, showRb: saved.showRb !== false, showDue: saved.showDue !== false,
+      alert: alertPrefs(saved.alert) };
+  }
+  // 页面上方改过的异常口径：只认大于 0 的数，没改过或填得不对的用默认值
+  function alertPrefs(saved) {
+    const out = {};
+    ['pickUph', 'blockHours'].forEach((k) => { const v = Number(saved && saved[k]); out[k] = Number.isFinite(v) && v > 0 ? v : CONFIG.alert[k]; });
+    return out;
   }
   function savePrefs() {
     const raw = JSON.stringify(state.prefs);
@@ -1030,6 +1063,8 @@
     autoHold: false,
   };
   state.prefs = loadPrefs();
+  // 现在用的异常口径：默认值 + 页面上方改过的
+  const alertCfg = () => Object.assign({}, CONFIG.alert, state.prefs.alert);
   // 最近一次整轮刷新的结果，给定时播报看的：{ at, kind: 'ok' | 'warn' | 'err' | 'stop', calls, text, verify, login }
   const watch = { last: null };
 
@@ -1140,9 +1175,44 @@
   const bar2 = el('div', 'bar');
   const dueChips = el('div', 'bar');
   bar2.append(rbLab, dueLab, el('span', 'vsep'), dueChips);
+  // 第三行：异常口径。改了马上重算卡片上的标记（不用重新查），并记在这台电脑上；定时播报读的也是这里的数
+  const bar3 = el('div', 'bar cfg');
+  const alertBoxes = {};
+  const numBox = (key, step, title) => {
+    const i = el('input');
+    i.type = 'number';
+    i.min = '0';
+    i.step = step;
+    i.value = String(state.prefs.alert[key]);
+    i.title = title;
+    i.addEventListener('change', () => {
+      const v = Number(i.value);
+      state.prefs.alert[key] = Number.isFinite(v) && v > 0 ? v : CONFIG.alert[key];
+      i.value = String(state.prefs.alert[key]);
+      savePrefs();
+      if (state.board) render();
+    });
+    alertBoxes[key] = i;
+    return i;
+  };
+  const alertReset = el('span', 'lk', '恢复默认');
+  alertReset.title = '改回默认值：拣货 ' + CONFIG.alert.pickUph + '、' + CONFIG.alert.blockHours + ' 小时';
+  alertReset.addEventListener('click', () => {
+    state.prefs.alert = alertPrefs(null);
+    Object.keys(alertBoxes).forEach((k) => { alertBoxes[k].value = String(state.prefs.alert[k]); });
+    savePrefs();
+    if (state.board) render();
+  });
+  const alertSum = el('span', 'sp');
+  const cfgText = (t) => document.createTextNode(t);
+  bar3.append(el('span', 'cl', '异常口径'), cfgText('UPH 异常：拣货每小时低于'),
+    numBox('pickUph', '1', '拣货 UPH = 某个容器已拣的件数 ÷ 它的拣选用时（从开始拣选算起）。拣了满 ' + CONFIG.alert.minMinutes + ' 分钟才算，低于这个数就标红、算 UPH 异常'),
+    cfgText('件'), el('span', 'vsep'), cfgText('生产异常：停在一个状态超过'),
+    numBox('blockHours', '0.5', '卡片停在现在这个状态（卡片上「已 X」那个时间）超过这么多小时，算生产异常。「已拣选」又不用合流的单不算'),
+    cfgText('小时'), alertReset, alertSum);
   const content = el('div', '');
   content.style.cssText = 'display:flex;flex-direction:column;gap:18px;';
-  bd.append(st, bar, bar2, content);
+  bd.append(st, bar, bar2, bar3, content);
   ov.append(hd, bd);
   root.append(tab, ov);
 
@@ -1202,9 +1272,18 @@
     return row;
   }
 
+  // 「UPH 86」这样的小标签，低于设定值的标红。x：{ uph, low }；what：算的是什么，写在悬停提示里
+  function uphEl(x, limit, what) {
+    const e = el('span', 'uph' + (x.low ? ' low' : ''), 'UPH ' + Math.round(x.uph));
+    e.title = what + '，每小时 ' + Math.round(x.uph) + ' 件' + (x.low ? '，低于设定的 ' + limit : '（设定的下限是 ' + limit + '）');
+    return e;
+  }
+
   function cardEl(c, tz, q, today) {
     const early = ['waitpick', 'picking'].indexOf(c.status) >= 0;
-    const card = el('div', 'pc s-' + c.status + (c.prePick && early ? ' notyet' : ''));
+    const a = alertCfg();
+    const fl = cardFlags(c, a);
+    const card = el('div', 'pc s-' + c.status + (c.prePick && early ? ' notyet' : '') + (fl.prod || fl.uph ? ' alert' : ''));
 
     const ph = el('div', 'ph');
     const no = el('div', 'no');
@@ -1212,6 +1291,17 @@
     no.append(el('span', 'pre', c.pickNo.slice(0, cut)), document.createTextNode(c.pickNo.slice(cut)));
     no.title = c.pickNo;
     ph.append(no);
+    // 异常卡片右上角标出异常类型，两种可以同时有
+    if (fl.prod) {
+      const t = el('span', 'ab t-prod', '生产异常');
+      t.title = '停在「' + c.statusText + '」已经 ' + durText(c.waited) + '，超过了设定的 ' + a.blockHours + ' 小时';
+      ph.append(t);
+    }
+    if (fl.uph) {
+      const t = el('span', 'ab t-uph', 'UPH 异常');
+      t.title = '有容器每小时拣的件数低于设定的 ' + a.pickUph + '，下面标红的就是';
+      ph.append(t);
+    }
     // 待拣选是三种 WMS 状态合起来的，这里标出这一张在 WMS 里到底是哪一种
     if (c.status === 'waitpick') {
       const sub = el('span', 'sub p' + c.pickStatus, 'WMS：' + c.pickStatusText);
@@ -1232,7 +1322,7 @@
     const line = el('div', 'line');
     if (c.since) {
       line.append(document.createTextNode(c.sinceText + ' ' + fmtTime(c.since, tz) + ' · 已 '));
-      line.append(el('span', 'wt', durText(c.waited)));
+      line.append(el('span', fl.prod ? 'red' : 'wt', durText(c.waited)));
     } else {
       line.append(el('span', 'muted', c.sinceText + '时间未知'));
     }
@@ -1270,7 +1360,7 @@
 
     const cl = el('div', 'cl');
     cl.append(el('span', 'lab', !c.containers.length ? '还没有拣选容器' :
-      '拣选容器 ' + c.containers.length + ' 个' + (c.pickTasks ? ' · 拣选员 · 已拣 / 应拣 · 拣选用时' : '')));
+      '拣选容器 ' + c.containers.length + ' 个' + (c.pickTasks ? ' · 拣选员 · 已拣 / 应拣 · 拣选用时 · UPH（满 ' + CONFIG.alert.minMinutes + ' 分钟才算）' : '')));
     c.containers.forEach((b) => {
       const row = el('div', 'cc b-' + b.state);
       const who = el('span', 'cp');
@@ -1297,7 +1387,10 @@
           else { tm.classList.add('done'); tm.title = '已拣完：' + fmtTime(k.from, tz) + ' 开始拣选 → ' + fmtTime(k.to, tz) + ' 完成' + got; }
         }
       }
-      row.append(el('span', 'cn', b.code), who, qty, tm, el('i', '', b.stateText || ''));
+      const bu = fl.boxes.get(b.code);
+      row.append(el('span', 'cn', b.code), who, qty, tm,
+        bu ? uphEl(bu, a.pickUph, '容器 ' + b.code + ' 拣了 ' + durText(k.sec) + '，已拣 ' + k.picked + ' 件') : el('span', 'uph', ''),
+        el('i', '', b.stateText || ''));
       if (q && b.code.toLowerCase().indexOf(q) >= 0) row.classList.add('hit');
       row.title = [k && taskTip(k.task, tz), taskTip(b.task, tz)].filter(Boolean).join('\n\n') || b.stateText || b.code;
       cl.append(row);
@@ -1388,6 +1481,11 @@
     const q = state.filter.q.trim().toLowerCase();
     const today = dayKey(b.nowSec, d.tz);
     const list = b.cards.filter((c) => cardVisible(c, state.filter));
+    // 现在有几张异常卡片，写在异常口径那一行的末尾
+    const flags = b.cards.map((c) => cardFlags(c, alertCfg()));
+    alertSum.textContent = '';
+    alertSum.append(cfgText('现在 '), el('span', 'n-prod', '生产异常 ' + flags.filter((f) => f.prod).length + ' 张'), cfgText(' · '),
+      el('span', 'n-uph', 'UPH 异常 ' + flags.filter((f) => f.uph).length + ' 张'));
     shown.textContent = (list.length === b.total ? '共 ' + b.total + ' 张拣选单' : '显示 ' + list.length + ' / ' + b.total + ' 张') +
       (b.hiddenCards.length ? '，另 ' + b.hiddenCards.length + ' 张无出库单未显示' : '');
     shown.title = b.hiddenCards.length ? '没有对应出库单的拣选单：' + b.hiddenCards.map((c) => c.pickNo).join('、') : '';
@@ -1720,7 +1818,7 @@
     alerts: () => {
       if (!state.data) return [];
       if (!state.run) rebuild();
-      return state.board ? buildAlerts(state.board.cards, Math.floor(Date.now() / 1000), CONFIG.alert) : [];
+      return state.board ? buildAlerts(state.board.cards, Math.floor(Date.now() / 1000), alertCfg()) : [];
     },
   };
 
