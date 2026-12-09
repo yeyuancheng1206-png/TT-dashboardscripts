@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTP WMS 合流看板
 // @namespace    yqn.ttp.mergeboard
-// @version      0.3.5
+// @version      0.3.7
 // @description  在 TikTok WMS 页面内看还没取消、还没进复核的普通拣选单现在走到哪一步：待拣选（WMS 里的已创建 / 待拣选 / 已分配，卡片上标出是哪一种）、拣选中、已拣选、合流中、合流完成、待播种、播种中；一张拣选单一张卡片，带拣选容器（拣选员、已拣 / 应拣件数、拣选用时）、合流库位和各应出库日期的出库单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-merge-board.user.js
@@ -55,7 +55,7 @@
     task: {
       apiPath: '/api/v1/supply_chain_wms/pc/base/task/list_task_batch',
       types: ['outbound_merge', 'sorting'], // 合流和播种两类任务，决定卡片状态
-      // 拣选任务：一个容器一条，带拣选员、已拣 / 应拣件数和领取、完成时间。单独查一次，查不到不影响卡片，只是容器上没有件数和用时
+      // 拣选任务：一个容器一条，带拣选员、已拣 / 应拣件数和领取、开始拣选、完成时间。单独查一次，查不到不影响卡片，只是容器上没有件数和用时
       pickTypes: ['pick'],
       batchSize: 50, // 一次查多少张拣选单的任务
       pageSize: 100, // 这个接口每页最多 100，传更大只回 10 条
@@ -344,14 +344,18 @@
 
     const latest = (list, code) => list.filter((t) => t.container_code === code).sort(byNewest)[0];
     // 容器的拣选情况（拣选任务一个容器一条）：拣选员、已拣 / 应拣件数；
-    // 拣选用时：拣完的 = 领取到完成，还在拣的 = 领取到现在（用户 2026-12-04 定的）
+    // 拣选用时的起点是任务的拣选开始时间（start_time），不是领取时间（用户 2026-12-09 改的；12-04 原来定的是领取时间）：
+    // 拣完的 = 开始拣选到完成，还在拣的 = 开始拣选到现在；领了还没开始拣的没有用时，单独算一种「已领取」，
+    // 另外记它从领取到现在已经多久没开始（waitSec，用户 2026-12-09 要的）
     const pickInfo = (code) => {
       const list = pickTs.filter((t) => t.container_code === code);
       if (!list.length) return null;
       const started = list.filter(isStarted);
       const done = list.every(isDone);
-      const from = minOf(started, (t) => num(t.fetch_time) || num(t.start_time));
+      const from = minOf(started, (t) => num(t.start_time));
+      const fetched = minOf(started, (t) => num(t.fetch_time));
       const to = done ? maxOf(list, (t) => num(t.finish_time)) : 0;
+      const state = done ? 'done' : (!started.length ? 'wait' : (from ? 'doing' : 'claimed')); // 拣完 / 没人领取 / 还在拣 / 领了还没开始拣
       // 拣选员 = 任务的操作人；没人领取的任务上那个名字不是拣选的人，不算
       const pickers = [];
       started.forEach((t) => { const o = String(t.operator || '').trim(); if (o && pickers.indexOf(o) < 0) pickers.push(o); });
@@ -359,9 +363,10 @@
         picker: pickers.join('、'),
         picked: list.reduce((n, t) => n + num(t.actual_qty), 0),
         expect: list.reduce((n, t) => n + num(t.expected_qty), 0),
-        state: done ? 'done' : (started.length ? 'doing' : 'wait'), // 拣完 / 还在拣 / 没人领取
-        from, to,
+        state,
+        from, to, fetched,
         sec: from ? Math.max(0, (done ? (to || from) : nowSec) - from) : 0,
+        waitSec: state === 'claimed' && fetched ? Math.max(0, nowSec - fetched) : 0, // 领了之后到现在一直没开始拣的时间
         task: list.slice().sort(byNewest)[0],
       };
     };
@@ -966,6 +971,9 @@
     '.cc .ct.done { color: #1d2129; }',
     '.cc .ct.doing { color: #e0241b; }',
     '.cc .ct.none { color: #86909c; font-weight: 400; }',
+    // 领了还没开始拣：字是灰的，到现在没开始的时间用橙色标出来
+    '.cc .ct.claimed { color: #86909c; font-weight: 400; white-space: nowrap; }',
+    '.cc .ct.claimed b { color: #d9730d; font-weight: 600; }',
     '.cc i { font-style: normal; font-size: 11px; color: var(--k); font-weight: 600; text-align: right; }',
     '.cc.b-picking { --k: #6b7785; }',
     '.cc.b-wait { --k: #1d6fe0; }',
@@ -1155,6 +1163,7 @@
     if (t.operator) parts.push('操作人 ' + t.operator);
     if (num(t.create_time)) parts.push('创建 ' + fmtTime(t.create_time, tz));
     if (num(t.fetch_time)) parts.push('领取 ' + fmtTime(t.fetch_time, tz));
+    if (num(t.start_time)) parts.push('开始 ' + fmtTime(t.start_time, tz));
     if (num(t.finish_time)) parts.push('完成 ' + fmtTime(t.finish_time, tz));
     parts.push(t.task_batch_no);
     return parts.join('\n');
@@ -1273,9 +1282,20 @@
         if (k.picker) who.title = '拣选员 ' + k.picker;
         qty.append(el('b', '', String(k.picked)), document.createTextNode(' / ' + k.expect + ' 件'));
         if (k.state === 'wait') { tm.textContent = '待领取'; tm.classList.add('none'); }
-        else if (!k.from) { tm.textContent = '用时未知'; tm.classList.add('none'); }
-        else if (k.state === 'doing') { tm.textContent = durText(k.sec); tm.classList.add('doing'); tm.title = '还在拣：现在 − 领取时间（' + fmtTime(k.from, tz) + ' 领取）'; }
-        else { tm.textContent = durText(k.sec); tm.classList.add('done'); tm.title = '已拣完：' + fmtTime(k.from, tz) + ' 领取 → ' + fmtTime(k.to, tz) + ' 完成'; }
+        else if (k.state === 'claimed') {
+          tm.classList.add('claimed');
+          tm.append(document.createTextNode('已领取未开始'));
+          if (k.fetched) tm.append(document.createTextNode(' '), el('b', '', durText(k.waitSec)));
+          tm.title = '任务有人领了，还没开始拣' + (k.fetched ? '：' + fmtTime(k.fetched, tz) + ' 领取，到现在 ' + durText(k.waitSec) + ' 还没开始' : '（任务上没有领取时间）') +
+            '。拣选用时要等开始拣选之后才算';
+        }
+        else if (!k.from) { tm.textContent = '用时未知'; tm.classList.add('none'); tm.title = '任务上没有开始拣选的时间'; }
+        else {
+          const got = k.fetched ? '（' + fmtTime(k.fetched, tz) + ' 领取）' : '';
+          tm.textContent = durText(k.sec);
+          if (k.state === 'doing') { tm.classList.add('doing'); tm.title = '还在拣：现在 − 开始拣选的时间，' + fmtTime(k.from, tz) + ' 开始拣选' + got; }
+          else { tm.classList.add('done'); tm.title = '已拣完：' + fmtTime(k.from, tz) + ' 开始拣选 → ' + fmtTime(k.to, tz) + ' 完成' + got; }
+        }
       }
       row.append(el('span', 'cn', b.code), who, qty, tm, el('i', '', b.stateText || ''));
       if (q && b.code.toLowerCase().indexOf(q) >= 0) row.classList.add('hit');
