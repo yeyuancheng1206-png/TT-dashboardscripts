@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTP WMS 合流看板
 // @namespace    yqn.ttp.mergeboard
-// @version      0.3.4
+// @version      0.3.5
 // @description  在 TikTok WMS 页面内看还没取消、还没进复核的普通拣选单现在走到哪一步：待拣选（WMS 里的已创建 / 待拣选 / 已分配，卡片上标出是哪一种）、拣选中、已拣选、合流中、合流完成、待播种、播种中；一张拣选单一张卡片，带拣选容器（拣选员、已拣 / 应拣件数、拣选用时）、合流库位和各应出库日期的出库单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-merge-board.user.js
@@ -104,6 +104,18 @@
     // 等人在 WMS 页面上做完验证、把对应的勾去掉再勾上才接着查
     verifyCodes: ['10000'],
     timeoutMs: 60000,
+    // 定时播报用的异常口径。2026-12-08 试验版：下面这些数是我先定的，等用户按实际情况改。
+    // 生产异常 = 卡在合流 / 播种的某一步太久；UPH 异常 = 某个容器每小时拣的件数太低（拣的时间太短的不算）
+    alert: {
+      pickedMinutes: 30, // 已拣选（要合流的单）：拣完这么久合流还没开始
+      mergingMinutes: 30, // 合流中：开始合流这么久还没合完
+      mergedMinutes: 30, // 合流完成：这么久还没移出
+      tosowMinutes: 30, // 待播种：等了这么久还没开始播
+      sowingMinutes: 120, // 播种中：播了这么久还没播完
+      pickUph: 150, // 拣选中：某个容器每小时拣的件数低于这个数
+      minMinutes: 10, // 算 UPH 至少要拣了这么久
+      maxPickMinutes: 120, // 一个容器拣了超过这么久还没拣完的，是挂在那儿没人管，不是拣得慢，不算 UPH 异常
+    },
     autoMinutes: [0, 1, 3, 5], // 自动刷新可选的间隔，0 = 关
     bizType: 'FBT',
     fallbackCountry: 'US',
@@ -568,8 +580,39 @@
     return { by, calls, total: total || seen.size, complete: seen.size >= total };
   }
 
+  // ---------- 要播报的异常（给定时播报用） ----------
+
+  // 看板上的卡片 → 现在有哪些异常。每条：{ key, type, pickNo, text }
+  //   key：固定编号，同一件事每一轮算出来都一样，播报程序靠它认出「上一轮报过了」
+  //   type：'prod' 生产异常（卡在某一步太久）/ 'uph' UPH 异常（每小时做的量太低）——分这两类是用户 2026-12-08 定的
+  // 具体口径和数在 CONFIG.alert 里
+  function buildAlerts(cards, nowSec, a) {
+    const out = [];
+    const limit = { picked: a.pickedMinutes, merging: a.mergingMinutes, merged: a.mergedMinutes, tosow: a.tosowMinutes, sowing: a.sowingMinutes };
+    const say = { picked: '拣完 {t} 合流还没开始', merging: '合流了 {t} 还没合完', merged: '合流完成 {t} 还没移出', tosow: '等播种已经 {t}', sowing: '播种了 {t} 还没播完' };
+    (cards || []).forEach((c) => {
+      const add = (type, code, text, who) => out.push({ key: type + '|' + code + '|' + c.pickNo + (who ? '|' + who : ''), type, pickNo: c.pickNo,
+        text: c.pickNo + '（' + c.orders + ' 单）' + text });
+      const m = limit[c.status];
+      // 已拣选：不用合流的单（无需播种的、只有一个容器的）拣完就停在这一步，不算卡住；看不出要不要合流的也不报
+      if (m && c.waited > m * 60 && !(c.status === 'picked' && c.needMerge !== true)) {
+        add('prod', c.status, say[c.status].replace('{t}', durText(c.waited)) + (c.rb ? '，合流库位 ' + c.rb : ''));
+      }
+      if (c.status !== 'picking') return;
+      c.containers.forEach((box) => {
+        const p = box.pick;
+        if (!p || p.state !== 'doing' || p.sec < a.minMinutes * 60 || p.sec > a.maxPickMinutes * 60) return;
+        const uph = p.picked / (p.sec / 3600);
+        if (uph < a.pickUph) {
+          add('uph', 'pick', '容器 ' + box.code + (p.picker ? '（' + p.picker + '）' : '') + ' 拣了 ' + durText(p.sec) + '，' + p.picked + ' / ' + p.expect + ' 件，每小时 ' + Math.round(uph) + ' 件（低于 ' + a.pickUph + '）', box.code);
+        }
+      });
+    });
+    return out;
+  }
+
   if (!IN_PAGE) {
-    module.exports = { CONFIG, STATUS, PRE_PICK, buildBoard, buildCard, cardVisible, collectPicks, collectTasks, collectDue, dueSummary, isCancelled, dayKey,
+    module.exports = { buildAlerts, CONFIG, STATUS, PRE_PICK, buildBoard, buildCard, cardVisible, collectPicks, collectTasks, collectDue, dueSummary, isCancelled, dayKey,
       rbTarget, rbOf, sowModeOf, taskWindow, localToEpoch, fmtTime, durText, tieTimes };
     return;
   }
@@ -704,7 +747,12 @@
     });
   }
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // 平时就是普通定时器。定时播报来读卡片的那一趟（它在页面里执行一段读卡片的脚本）会临时换成它自己放在 Worker 里的计时：
+  // 那个标签页在后台，页面自己的定时器会被浏览器压慢，两次请求之间的等待会被拖得很长
+  const sleep = (ms) => {
+    const w = PAGE && PAGE.__ttpBoards;
+    return w && typeof w.sleep === 'function' ? w.sleep(ms) : new Promise((r) => setTimeout(r, ms));
+  };
 
   // 一轮刷新里的 WMS 请求都走这里：一次只发一个、两次之间留间隔、能中途停、有总数上限
   function caller(run) {
@@ -974,6 +1022,8 @@
     autoHold: false,
   };
   state.prefs = loadPrefs();
+  // 最近一次整轮刷新的结果，给定时播报看的：{ at, kind: 'ok' | 'warn' | 'err' | 'stop', calls, text, verify, login }
+  const watch = { last: null };
 
   // 没有对应出库单的拣选单记在油猴存储里（拣选单号 → 查的时间）：下次打开看板它们直接不显示，也不用每次都去反查
   const EMPTY_KEY = 'ttpMergeBoardEmptyPicks';
@@ -1529,7 +1579,9 @@
       if (data.taskMissing > 0) notes.push('任务列表可能漏了 ' + data.taskMissing + ' 条，个别卡片的进度可能偏旧');
       if (rbLeft > 0) notes.push('还有 ' + rbLeft + ' 张拣选单的合流库位没查（一次最多 ' + CONFIG.mergeLoc.maxCalls + ' 张），下次刷新接着查');
       if (notes.length) msg += '\n注意：' + notes.join('；') + '。';
-      setStatus(notes.length ? 'warn' : 'ok', msg);
+      const runKind = notes.length ? 'warn' : 'ok';
+      setStatus(runKind, msg);
+      watch.last = { at: Date.now(), kind: runKind, calls: run.calls, text: msg.split('\n')[0], verify: false, login: false };
     } catch (err) {
       const cancelled = err && err.code === 'CANCELLED';
       if (err && err.code === 'API') state.lastError = { at: Date.now(), step: run.step, path: err.path, code: err.apiCode, text: err.detail, raw: err.raw, picks: [] };
@@ -1537,6 +1589,8 @@
       if (err && err.verify) state.autoHold = true;
       setStatus(cancelled ? 'idle' : 'err', errorText(err) + (!cancelled && run.step ? '\n出错的那一步：' + run.step + '（已发 ' + run.calls + ' 个请求）' : '') +
         (loaded ? '\n卡片已经是这一次的结果，只是合流库位 / 应出库日期没查完，再点「刷新」会接着查。' : (state.board ? '\n下面仍是上一次的结果。' : '')));
+      watch.last = { at: Date.now(), kind: cancelled ? 'stop' : 'err', calls: run.calls, text: errorText(err), verify: !!(err && err.verify),
+        login: !!err && (err.code === 'HTTP' || err.code === 'PARSE') };
     } finally {
       saveDueStore(); // 中途出错也把已经查到的记下来，下次不用重查
       state.run = null;
@@ -1623,6 +1677,31 @@
       if (state.board) render();
     },
     config: CONFIG,
+  };
+
+  // 登记到页面上，给定时播报用：它每隔一段时间在这个页面里执行一段读卡片的脚本，挨个叫各看板刷新、读出异常卡片，再发到钉钉群。
+  // 没有定时播报时，这只是往页面上多挂了一个没人用的对象
+  const boardReg = PAGE.__ttpBoards || (PAGE.__ttpBoards = { v: 1, members: {} });
+  if (!boardReg.members) boardReg.members = {};
+  boardReg.members.merge = {
+    id: 'merge', name: '合流看板',
+    info: () => {
+      // 现在有没有哪一步被 WMS 要求滑块验证：拣选单 / 任务列表（整个刷新停了），或合流库位、应出库日期那两项
+      const rb = state.rbPause;
+      const due = state.duePause;
+      const verify = state.autoHold ? ((watch.last && watch.last.verify && watch.last.text) || 'WMS 要求做滑块验证')
+        : (rb && rb.verify ? '查合流库位被 WMS 要求做滑块验证（' + rb.text + '）'
+          : (due && due.verify ? '查应出库日期被 WMS 要求做滑块验证（' + due.text + '）' : ''));
+      return { open: ov.classList.contains('on'), running: !!state.run, dataAt: state.data ? state.data.asOf * 1000 : 0, tz: state.data ? state.data.tz : '', wh: state.data ? state.data.warehouse || '' : '', verify, last: watch.last };
+    },
+    // 和点「刷新」一样整个刷一遍；这里正在查的时候不插队
+    refresh: async () => { if (state.run) return { busy: true }; await start(); return watch.last; },
+    // 现在有哪些异常卡片要播报：按当前时间把卡片重算一遍再挑（正在查的时候不动卡片，用上一次算好的）
+    alerts: () => {
+      if (!state.data) return [];
+      if (!state.run) rebuild();
+      return state.board ? buildAlerts(state.board.cards, Math.floor(Date.now() / 1000), CONFIG.alert) : [];
+    },
   };
 
   // 挂在 <html> 下而不是 <body> 里，页面框架重绘 body 时不会被带走
