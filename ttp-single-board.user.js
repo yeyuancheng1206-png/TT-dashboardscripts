@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTP WMS 一单一看板
 // @namespace    yqn.ttp.singleboard
-// @version      0.2.7
+// @version      0.2.8
 // @description  在 TikTok WMS 页面内看单品单件（一单一）拣选单的拣货和复核进度：一张拣选单一张卡片，写共多少单；还没拣完的写已拣多少单；复核中的写已复核多少单、每个复核员复核了多少、第一个到最后一个包裹用了多久；带各应出库日期的出库单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-single-board.user.js
@@ -707,11 +707,37 @@
     });
   }
 
-  // 平时就是普通定时器。定时播报来读卡片的那一趟（它在页面里执行一段读卡片的脚本）会临时换成它自己放在 Worker 里的计时：
-  // 那个标签页在后台，页面自己的定时器会被浏览器压慢，两次请求之间的等待会被拖得很长
+  // 页面在后台时，页面自己的定时器会被浏览器压慢（每次至少 1 秒，后台超过 5 分钟后一分钟才醒一次），两次请求之间的等待会被拖得很长；
+  // Worker 里的定时器不受这个限制。看板收起着也自动刷新之后（用户 2026-12-10 要的），页面在后台时刷新是常事：
+  // 页面在前台就用普通定时器，在后台就交给 Worker 计时；Worker 建不起来、没回话，就还是靠普通定时器。
+  // 定时播报来读卡片的那一趟会把它自己的 Worker 计时借给看板（__ttpBoards.sleep），有它就用它
+  const bgSleep = (() => {
+    let worker = null;
+    let tried = false;
+    let seq = 0;
+    const waiting = new Map();
+    return (ms) => new Promise((resolve) => {
+      if (!tried) {
+        tried = true;
+        try {
+          const src = 'onmessage=function(e){var d=e.data;setTimeout(function(){postMessage(d.id);},d.ms);};';
+          worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+          worker.onmessage = (e) => { const fn = waiting.get(e.data); if (fn) fn(); };
+          worker.onerror = () => { worker = null; };
+        } catch (e) { worker = null; }
+      }
+      const id = ++seq;
+      let done = false;
+      const finish = () => { if (done) return; done = true; waiting.delete(id); clearTimeout(backup); resolve(); };
+      // 后手：Worker 没回话时靠页面自己的定时器，晚 2 秒
+      const backup = setTimeout(finish, ms + (worker ? 2000 : 0));
+      if (worker) { waiting.set(id, finish); worker.postMessage({ id, ms }); }
+    });
+  })();
   const sleep = (ms) => {
     const w = PAGE && PAGE.__ttpBoards;
-    return w && typeof w.sleep === 'function' ? w.sleep(ms) : new Promise((r) => setTimeout(r, ms));
+    if (w && typeof w.sleep === 'function') return w.sleep(ms);
+    return document.hidden && CONFIG.bgWorker !== false ? bgSleep(ms) : new Promise((r) => setTimeout(r, ms));
   };
 
   // 一轮刷新里的 WMS 请求都走这里：一次只发一个、两次之间留间隔、能中途停、有总数上限
@@ -939,6 +965,9 @@
     filter: { status: new Set(), due: new Set(), q: '' },
     prefs: { auto: 0, showDue: true, showRev: true, collapsed: [] },
     autoTimer: null, nextAuto: 0,
+    // 自动刷新从哪儿算起：autoOwn = 这个标签页自己上一次刷完的时间；
+    // autoSeen = 看到别的标签页最近一次开始刷新的时间（刚打开页面时从打开那一刻算，所以新页面先等一个间隔）
+    autoOwn: 0, autoSeen: Date.now(),
     // 拣选单 / 任务列表本身被要求滑块验证时，自动刷新先停下，等人手动点一次「刷新」
     autoHold: false,
   };
@@ -1452,14 +1481,58 @@
     stopBtn.disabled = !on;
   }
 
+  // ---------- 自动刷新 ----------
+  // 设了自动刷新就一直按间隔刷，看板收起着也刷（用户 2026-12-10 要的；以前一收起就停）。规矩：
+  //   · 同一个浏览器里开着好几个 WMS 标签页时，收起着的看板一个间隔里只让一个标签页去刷，别的轮空——不让每个标签页各刷各的、白占 WMS 的请求。
+  //     靠 AUTO_KEY 记着的「最近一次有标签页开始刷新的时间」来认。看板展开着的标签页照自己的间隔刷，不轮空。
+  //   · 打开看板的那一刻，这个标签页自己的数已经过了该刷的时间（它轮空了、电脑睡了一觉、定时器被浏览器压慢了），马上补刷一次。
+  //   · 刚打开的页面先等一个间隔，再开始在收起状态下刷（第一次打开看板还是直接查）。
+  //   · WMS 要求滑块验证时不自动刷新，等人手动点「刷新」。
+  //   · 在别的标签页把自动刷新关了、改了间隔，这里到点时跟着变。
+  const AUTO_KEY = 'ttpSingleBoardAutoAt';
+  const AUTO_JITTER = Math.floor(Math.random() * 10000); // 收起着的标签页各自错开几秒，免得同时醒来、都以为这个间隔还没人刷过
+  function autoStamp() {
+    let v = 0;
+    try { v = Number(gm.get ? gm.get(AUTO_KEY, 0) : localStorage.getItem(AUTO_KEY)) || 0; } catch (e) { /* 读不到就当没人刷过 */ }
+    return v > 0 && v <= Date.now() + 1000 ? v : 0;
+  }
+  function markAuto() {
+    try { if (gm.set) gm.set(AUTO_KEY, Date.now()); else localStorage.setItem(AUTO_KEY, String(Date.now())); } catch (e) { /* 记不了就算了，顶多几个标签页各刷各的 */ }
+  }
+  // 别的标签页改过自动刷新的间隔（或关了）：这里跟上
+  function syncAutoPref() {
+    const saved = loadPrefs().auto;
+    if (saved !== state.prefs.auto) { state.prefs.auto = saved; autoSel.value = String(saved); }
+  }
+  // 这个标签页下一次该刷的时间。展开着：自己上一次刷完 + 间隔；收起着：自己和别的标签页里最近的那一次 + 间隔，再错开几秒
+  function autoDue() {
+    const ms = state.prefs.auto * 60000;
+    return ov.classList.contains('on') ? state.autoOwn + ms : Math.max(state.autoOwn, state.autoSeen) + ms + AUTO_JITTER;
+  }
   function scheduleAuto() {
     if (state.autoTimer) { clearTimeout(state.autoTimer); state.autoTimer = null; }
     state.nextAuto = 0;
-    // 看板关着的时候不自动刷新，不白占 WMS 的请求；WMS 要求滑块验证时也不自动刷新，等人手动点「刷新」
-    if (!state.prefs.auto || !ov.classList.contains('on') || state.autoHold) return;
-    const ms = state.prefs.auto * 60000;
-    state.nextAuto = Date.now() + ms;
-    state.autoTimer = setTimeout(() => { state.autoTimer = null; state.nextAuto = 0; start(); }, ms);
+    syncAutoPref();
+    // WMS 要求滑块验证时不自动刷新，等人手动点「刷新」
+    if (!state.prefs.auto || state.autoHold) return;
+    const due = autoDue();
+    state.nextAuto = Math.max(due, Date.now());
+    // 到点的计时用页面自己的定时器就行：页面在后台时它最多晚一分钟
+    state.autoTimer = setTimeout(autoTick, Math.max(0, due - Date.now()));
+  }
+  function autoTick() {
+    state.autoTimer = null;
+    state.nextAuto = 0;
+    if (state.run) return; // 正在查：查完会重新排
+    syncAutoPref();
+    if (!state.prefs.auto || state.autoHold) return;
+    if (!ov.classList.contains('on')) {
+      // 收起着：这个间隔里已经有标签页刷过了，这里轮空，从它那一次算起再等一个间隔
+      const last = autoStamp();
+      if (last > state.autoSeen) state.autoSeen = last;
+      if (last && Date.now() - last < state.prefs.auto * 60000) { scheduleAuto(); return; }
+    }
+    start();
   }
 
   // 把一批包裹的复核任务记进 state：完成的进 rev（以后不再查），没完成的进 live（下次接着查）
@@ -1480,6 +1553,7 @@
     const run = { cancelled: false, calls: 0, step: '' };
     state.run = run;
     setRunning(true);
+    markAuto(); // 告诉别的标签页：这个间隔已经有人在刷了
     if (state.autoTimer) { clearTimeout(state.autoTimer); state.autoTimer = null; state.nextAuto = 0; }
     const progress = (text) => { run.step = text; setStatus('loading', '查询中：' + text + '（已发 ' + run.calls + ' 个请求）'); };
     setStatus('loading', '开始查询…');
@@ -1645,6 +1719,7 @@
       saveStores(); // 中途出错也把已经查到的出库单结果记下来，下次不用重查
       state.run = null;
       setRunning(false);
+      state.autoOwn = Date.now(); // 下一次自动刷新从这一次刷完算起（没刷成、被停掉的也算试过一次）
       scheduleAuto();
       if (state.board) render();
     }
@@ -1718,9 +1793,10 @@
   function open() {
     ov.classList.add('on');
     whEl.textContent = stored('WAREHOUSE_NAME');
-    // 第一次打开直接查；之后再打开先显示上次结果，要新数据点「刷新」
+    // 第一次打开直接查。之后再打开先显示上次结果；设了自动刷新、这个标签页的数又已经过了该刷的时间，
+    // scheduleAuto 会马上补刷一次（用户 2026-12-10 要的），没过就把「下次自动刷新」的时间对一下
     if (!state.board && !state.run) start();
-    else scheduleAuto();
+    else { scheduleAuto(); if (state.board && !state.run) render(); }
   }
 
   function close() {
@@ -1733,6 +1809,8 @@
   runBtn.addEventListener('click', () => { state.autoHold = false; start(); });
   stopBtn.addEventListener('click', () => { if (state.run) { state.run.cancelled = true; setStatus('loading', '正在停止…'); } });
   autoSel.addEventListener('change', () => { state.prefs.auto = num(autoSel.value); savePrefs(); scheduleAuto(); if (state.board) render(); });
+  // 页面从后台回到前台：定时器可能被浏览器压慢过、电脑可能睡过一觉，重新对一下表，过了点的马上刷
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && !state.run) { scheduleAuto(); if (state.board && ov.classList.contains('on')) render(); } });
   qInput.addEventListener('input', () => { state.filter.q = qInput.value; render(); });
   // 两个勾查的是同一个接口：重新勾任何一个，都把因为滑块验证 / 连着报错停下的解除，报过错的也重新查
   revBox.addEventListener('change', () => { state.prefs.showRev = revBox.checked; state.pkgPause = null; state.pkgErr.clear(); savePrefs(); if (state.board) render(); });
