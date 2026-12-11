@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTP WMS 一单一看板
 // @namespace    yqn.ttp.singleboard
-// @version      0.2.8
+// @version      0.2.9
 // @description  在 TikTok WMS 页面内看单品单件（一单一）拣选单的拣货和复核进度：一张拣选单一张卡片，写共多少单；还没拣完的写已拣多少单；复核中的写已复核多少单、每个复核员复核了多少、第一个到最后一个包裹用了多久；带各应出库日期的出库单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-single-board.user.js
@@ -90,7 +90,7 @@
       blockHours: 2, // 停在一个状态超过这么多小时算生产异常
       minMinutes: 10, // 历时不到这么多分钟的不算 UPH
     },
-    autoMinutes: [0, 1, 3, 5], // 自动刷新可选的间隔，0 = 关
+    autoMinutes: [0, 1, 3, 5, 15], // 自动刷新可选的间隔，0 = 关（15 分钟这一档是用户 2026-12-11 要加的）
     bizType: 'FBT',
     fallbackCountry: 'US',
     fallbackTimeZone: 'America/New_York',
