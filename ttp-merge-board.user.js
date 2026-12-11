@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTP WMS 合流看板
 // @namespace    yqn.ttp.mergeboard
-// @version      0.3.9
+// @version      0.3.10
 // @description  在 TikTok WMS 页面内看还没取消、还没进复核的普通拣选单现在走到哪一步：待拣选（WMS 里的已创建 / 待拣选 / 已分配，卡片上标出是哪一种）、拣选中、已拣选、合流中、合流完成、待播种、播种中；一张拣选单一张卡片，带拣选容器（拣选员、已拣 / 应拣件数、拣选用时）、合流库位和各应出库日期的出库单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-merge-board.user.js
@@ -112,7 +112,7 @@
       blockHours: 2, // 停在一个状态超过这么多小时算生产异常
       minMinutes: 10, // 历时不到这么多分钟的不算 UPH
     },
-    autoMinutes: [0, 1, 3, 5], // 自动刷新可选的间隔，0 = 关
+    autoMinutes: [0, 1, 3, 5, 15], // 自动刷新可选的间隔，0 = 关（15 分钟这一档是用户 2026-12-11 要加的）
     bizType: 'FBT',
     fallbackCountry: 'US',
     fallbackTimeZone: 'America/New_York',
