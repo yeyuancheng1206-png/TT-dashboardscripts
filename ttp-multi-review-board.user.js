@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTP WMS 一单多复核看板
 // @namespace    yqn.ttp.multireview
-// @version      0.3.4
+// @version      0.3.5
 // @description  在 TikTok WMS 页面内看一单多拣选单的复核进度：一张复核中的拣选单一张卡片，写共多少单、已复核多少单、每个复核员做了几个出库复核任务、多少件、多少单、用了多久，整张单的复核总人时；带各应出库日期还没复核的单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-multi-review-board.user.js
@@ -128,7 +128,7 @@
       blockHours: 2, // 停在一个状态超过这么多小时算生产异常
       minMinutes: 10, // 历时不到这么多分钟的不算 UPH
     },
-    autoMinutes: [0, 3, 5, 10], // 自动刷新可选的间隔，0 = 关
+    autoMinutes: [0, 3, 5, 10, 15], // 自动刷新可选的间隔，0 = 关（15 分钟这一档是用户 2026-12-11 要加的）
     bizType: 'FBT',
     fallbackCountry: 'US',
     fallbackTimeZone: 'America/New_York',
