@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTP WMS 一单一看板
 // @namespace    yqn.ttp.singleboard
-// @version      0.2.9
+// @version      0.2.10
 // @description  在 TikTok WMS 页面内看单品单件（一单一）拣选单的拣货和复核进度：一张拣选单一张卡片，写共多少单；还没拣完的写已拣多少单；复核中的写已复核多少单、每个复核员复核了多少、第一个到最后一个包裹用了多久；带各应出库日期的出库单数
 // @homepageURL  https://github.com/yeyuancheng1206-png/TT-dashboardscripts
 // @updateURL    https://raw.githubusercontent.com/yeyuancheng1206-png/TT-dashboardscripts/main/ttp-single-board.user.js
@@ -66,6 +66,11 @@
       // 「已取消」的出库单状态编码：600（2026-12-03 从 WMS 页面的字典里读到的）。除了这里列的，还会看出库单的 is_cancel 字段
       cancelStatus: [600],
     },
+    // 交易发货单列表这个接口查多了 WMS 会要求滑块验证。三个看板、所有标签页共用一本账（记在页面的 localStorage 里）：
+    // 最近 windowMinutes 分钟里一共查了多少（请求数、带回来的出库单行数），到了上限剩下的留到以后的刷新再查；
+    // 被要求滑块验证之后，所有看板、所有标签页一起停 holdMinutes 这么久再自动试（连着被拦，一次比一次停得久）。
+    // 这几个数是 2026-12-12 先估的（当天实测一口气查两千来行就会被拦），等账本攒几天数再校准
+    gate: { windowMinutes: 10, maxCalls: 20, maxRows: 1500, holdMinutes: [20, 40, 80], logKeep: 3000 },
     review: {
       maxCalls: 80, // 一次刷新最多为复核任务发多少个请求，没查完的下次刷新接着查
     },
@@ -77,7 +82,9 @@
     pauseMinutes: 30, // 连着 failStreak 张都报错：这一项暂停这么久不查
     // WMS 要求做滑块验证时，接口只回这个编码、没有文字（{"code":10000}，50 毫秒就回）。2026-12-05、12-07 在真 WMS 上都遇到过：
     // 这时打开「交易发货单」页面，页面会弹出「请完成下列验证后继续」的拼图滑块，人拖完之后同样的请求又正常了。
-    // 脚本在后台发请求，弹不出滑块，也不该替人过验证：遇到它就立刻停查这一项、不自动重试，等人做完验证、把勾去掉再勾上才接着查
+    // 脚本在后台发请求，弹不出滑块，也不该替人过验证：遇到它就立刻停查这一项。
+    // 反查出库单（交易发货单）那一项：所有看板一起停一段时间再自动试（见上面的 gate），人做完验证、把勾去掉再勾上可以马上接着查；
+    // 拣选单 / 任务列表被要求验证：不自动重试，等人做完验证再点「刷新」
     verifyCodes: ['10000'],
     timeoutMs: 60000,
     // 卡片上的异常口径（用户 2026-12-09 定的），看板标卡片和定时播报用的是同一套。这里是默认值；页面上方可以改，改了记在这台电脑上。
@@ -587,8 +594,56 @@
     return out;
   }
 
+  // ---------- 交易发货单接口的公用账本（合流 / 一单多复核 / 一单一三个看板脚本里这一段是一样的） ----------
+  // log：最近发过的请求，每条 [时间, 带回来几行, 哪个看板, 是不是被要求滑块验证（1 / 0）]
+  // hold：被要求滑块验证之后，所有看板、所有标签页一起停到这个时间；level：连着被拦了几次
+  const BOARD_ID = 'single';
+  const GATE_KEY = 'ttpBoardsConsignmentGate';
+  const gate = {
+    read() {
+      let v = {};
+      try { v = JSON.parse(localStorage.getItem(GATE_KEY) || '{}') || {}; } catch (e) { /* 读不到就当没记过 */ }
+      return { log: Array.isArray(v.log) ? v.log : [], hold: num(v.hold), level: num(v.level) };
+    },
+    write(v) { try { localStorage.setItem(GATE_KEY, JSON.stringify(v)); } catch (e) { /* 存不了就算了，只是别的标签页不知道 */ } },
+    // 整个看板刷新时，现在还能不能接着查这个接口。返回 { ok, why: 'hold' 被拦过先停着 / 'budget' 这一阵查得够多了, until: 到什么时候（毫秒） }
+    room() {
+      const g = CONFIG.gate;
+      const v = gate.read();
+      const now = Date.now();
+      if (v.hold > now) return { ok: false, why: 'hold', until: v.hold };
+      const from = now - g.windowMinutes * 60000;
+      const recent = v.log.filter((x) => num(x[0]) >= from && !num(x[3]));
+      const rows = recent.reduce((n, x) => n + num(x[1]), 0);
+      if (recent.length >= g.maxCalls || rows >= g.maxRows) return { ok: false, why: 'budget', until: (recent.length ? num(recent[0][0]) : now) + g.windowMinutes * 60000 };
+      return { ok: true, why: '', until: 0 };
+    },
+    // 每发一个请求记一笔。rows：带回来几行；blocked：这一个被要求滑块验证；byHand：是人在卡片上点的（不是整个看板刷新带出来的）
+    note(rows, blocked, byHand) {
+      const g = CONFIG.gate;
+      const v = gate.read();
+      const now = Date.now();
+      v.log.push([now, blocked ? 0 : num(rows), BOARD_ID, blocked ? 1 : 0]);
+      if (v.log.length > g.logKeep) v.log = v.log.slice(-g.logKeep);
+      if (blocked) {
+        // 已经在停查的时候又被拦（人在卡片上点的，或者别的标签页同时撞上的）：不加码，照原来记的时间停
+        if (!(v.hold > now)) {
+          v.level = Math.min(v.level + 1, g.holdMinutes.length);
+          v.hold = now + g.holdMinutes[v.level - 1] * 60000;
+        }
+      } else if (byHand || (v.hold && v.hold <= now)) {
+        // 人点的那一下查成了，或者停够了之后又查成了：接口是通的，不用再停
+        v.hold = 0;
+        v.level = 0;
+      }
+      gate.write(v);
+    },
+    // 人做完滑块验证、把勾去掉再勾上：不用再等
+    clear() { const v = gate.read(); v.hold = 0; v.level = 0; gate.write(v); },
+  };
+
   if (!IN_PAGE) {
-    module.exports = { buildAlerts, cardFlags, uphOf, CONFIG, STATUS, SHOWN, PICK_STATUS, buildBoard, buildCard, cardVisible, collectPicks, collectTasks, collectOrders,
+    module.exports = { gate, buildAlerts, cardFlags, uphOf, CONFIG, STATUS, SHOWN, PICK_STATUS, buildBoard, buildCard, cardVisible, collectPicks, collectTasks, collectOrders,
       pkgList, dueSummary, dueKeys, DUE_NONE, bestByPkg, reviewSummary, isCancelled, lite, dayKey, taskWindow, fmtTime, fmtShort, durText, tieTimes };
     return;
   }
@@ -751,6 +806,28 @@
       run.calls++;
       return wmsPost(path, body, headers);
     };
+  }
+
+  // 向交易发货单列表发的请求都走这里，每一个都往公用账本上记一笔：查成了记带回来几行，被要求滑块验证记一次被拦，别的报错不记。
+  // byHand：是人在卡片上点的（不是整个看板刷新带出来的）
+  function pkgFetch(call, byHand) {
+    return async (body) => {
+      let data;
+      try {
+        data = await call(CONFIG.pkg.apiPath, body, { 'agw-js-conv': 'str' });
+      } catch (err) {
+        if (err && err.verify) gate.note(0, true);
+        throw err;
+      }
+      gate.note(((data.data && data.data.list) || data.list || []).length, false, byHand);
+      return data;
+    };
+  }
+
+  // 反查出库单被要求滑块验证之后，这个标签页停到什么时候：跟着公用账本走，到点自动再试（账本存不了时自己按第一档算）
+  function verifyUntil() {
+    const hold = gate.read().hold;
+    return hold > Date.now() ? hold : Date.now() + CONFIG.gate.holdMinutes[0] * 60000;
   }
 
   // 一次刷新的第一段：拣选单 → 正在拣的那些的拣选任务。复核明细在卡片出来之后再补
@@ -959,7 +1036,8 @@
     due: new Map(), pkg: new Map(), rev: new Map(), live: new Map(), revAt: new Map(),
     // 反查出库单时报过错的拣选单：拣选单号 → { at, text }
     pkgErr: new Map(), lastError: null,
-    // 接口连着报错后暂停查询：{ until, text }；WMS 要求滑块验证时是 { until: Infinity, text, verify: true }，一直停到人重新勾选
+    // 接口连着报错后暂停查询：{ until, text }；WMS 要求滑块验证时是 { until, text, verify: true }，
+    // until 跟着公用账本走（见 verifyUntil）：到点自动再试，人重新勾选可以马上解除
     pkgPause: null,
     // due：选中的应出库日期（'2026-12-05' 这样的日期，或 DUE_NONE = 未查到），空 = 全部
     filter: { status: new Set(), due: new Set(), q: '' },
@@ -1013,9 +1091,10 @@
   }
   loadStores();
 
-  // WMS 要求滑块验证时写给人看的话
-  function verifyText(detail) {
-    return '应出库日期和复核明细没查：WMS 要求做滑块验证（' + detail + '）。脚本已经停查这一项，不会自动重试。请在 WMS 里打开「交易发货单」页面，' +
+  // WMS 要求滑块验证时写给人看的话。until：停查到什么时候（毫秒），到点自动再试
+  function verifyText(detail, until) {
+    return '应出库日期和复核明细没查：WMS 要求做滑块验证（' + detail + '）。所有看板先停查这一项' +
+      (until ? '到 ' + fmtClock(Math.floor(until / 1000), warehouseTz()).slice(0, 5) : '') + '，到点自动再试。想马上查：在 WMS 里打开「交易发货单」页面，' +
       '手动拖完弹出的滑块、等页面正常出数据，再回看板把上面「查应出库日期」或「查复核明细」的勾去掉再勾上，然后点刷新';
   }
 
@@ -1140,7 +1219,7 @@
   // e：这一张现在为什么没查到（滑块验证 / 报错），没有就是单纯还没轮到
   function askEl(text, e, pickNo) {
     const x = el('span', 'ask', text);
-    x.title = (e ? (e.verify ? verifyText(e.text) : 'WMS 返回错误：' + e.text) + '\n\n' : '') +
+    x.title = (e ? (e.verify ? verifyText(e.text, e.until) : 'WMS 返回错误：' + e.text) + '\n\n' : '') +
       '点一下只查这一张拣选单（反查出库单 1 个请求，超过 500 单的 2 个；复核中的再查它的复核任务），不整个刷新。' +
       (e && e.verify ? '请先在 WMS 里做完滑块验证再点。' : '') + '正在刷新的时候点了不起作用，等这一轮查完再点';
     x.addEventListener('click', (ev) => { ev.stopPropagation(); lookupOne(pickNo, false); });
@@ -1576,12 +1655,14 @@
       const errTtl = CONFIG.errorRetryMinutes * 60000;
       const erredLately = (no) => { const e = state.pkgErr.get(no); return !!e && Date.now() - e.at < errTtl; };
       const paused = () => { const p = state.pkgPause; if (p && Date.now() >= p.until) state.pkgPause = null; return state.pkgPause; };
-      const stats = { pkgCalls: 0, pkgDone: 0, pkgLeft: 0, pkgPartial: 0, revCalls: 0, revLeft: 0, revMissing: 0, revFail: '' };
+      // gateLeft / gateWhy / gateUntil：公用账本不让接着查时，还剩几张拣选单没查、是哪种原因（hold / budget）、到几点
+      const stats = { pkgCalls: 0, pkgDone: 0, pkgLeft: 0, pkgPartial: 0, revCalls: 0, revLeft: 0, revMissing: 0, revFail: '', gateLeft: 0, gateWhy: '', gateUntil: 0 };
       const pkgFail = { picks: [], text: '', streak: 0, skipped: 0, verify: false };
 
       // ① 反查出库单：查一次同时拿到各应出库日期的单数和包裹清单，一张拣选单一个请求。
       //    勾了「查应出库日期」：看板上还没查过的拣选单都查；只勾了「查复核明细」：只查复核中、还没有包裹清单的。
-      //    复核中的先查，其余按看板上的顺序（流程靠前、等得久的在前）
+      //    复核中的先查，其余按看板上的顺序（流程靠前、等得久的在前）。
+      //    每查一张之前先看公用账本（gate）：被拦过还在停、或者这一阵查得够多了，就到此为止，剩下的留到以后的刷新
       if ((state.prefs.showDue || state.prefs.showRev) && !paused()) {
         const emptyTtl = CONFIG.pkg.emptyRecheckMinutes * 60000;
         const needDue = (c) => { const d = state.due.get(c.pickNo); return !d || (d.rows === 0 && Date.now() - d.at >= emptyTtl); };
@@ -1592,12 +1673,14 @@
         const codes = cancelStatusCodes();
         for (let i = 0; i < want.length; i++) {
           const c = want[i];
+          const room = gate.room();
+          if (!room.ok) { stats.gateLeft = want.length - i; stats.gateWhy = room.why; stats.gateUntil = room.until; break; }
           const need = Math.max(1, Math.ceil(c.orders / CONFIG.pkg.pageSize));
           if (stats.pkgCalls + need > CONFIG.pkg.maxCalls) { stats.pkgLeft = want.length - i; break; }
           progress('出库单 ' + (i + 1) + ' / ' + want.length + ' 张拣选单');
           let res;
           try {
-            res = await collectOrders((body) => call(CONFIG.pkg.apiPath, body, { 'agw-js-conv': 'str' }), c.pickNo);
+            res = await collectOrders(pkgFetch(call, false), c.pickNo);
           } catch (err) {
             // WMS 对这一张报错（接口有返回、只是返回的是错误）时记下来接着查别的；登录失效、断网这类照旧整个停下
             if (!err || err.code !== 'API') throw err;
@@ -1607,8 +1690,8 @@
             pkgFail.picks.push(c.pickNo);
             pkgFail.text = err.detail;
             const rest = want.length - i - 1;
-            // 要求滑块验证：一直停到人把勾去掉再勾上，不按时间自动恢复
-            if (err.verify) { pkgFail.verify = true; pkgFail.skipped = rest; state.pkgPause = { until: Infinity, text: err.detail, verify: true }; rebuild(); render(); break; }
+            // 要求滑块验证：这个标签页先停查这一项（账本上也记了，别的看板、别的标签页跟着一起停），到点自动再试；人把勾去掉再勾上可以马上解除
+            if (err.verify) { pkgFail.verify = true; pkgFail.skipped = rest; state.pkgPause = { until: verifyUntil(), text: err.detail, verify: true }; rebuild(); render(); break; }
             rebuild();
             render();
             if (++pkgFail.streak >= CONFIG.failStreak) { pkgFail.skipped = rest; state.pkgPause = { until: Date.now() + CONFIG.pauseMinutes * 60000, text: err.detail }; break; }
@@ -1687,11 +1770,18 @@
       }
       const p = state.pkgPause;
       if (p && (state.prefs.showDue || state.prefs.showRev)) {
-        if (p.verify) notes.push(verifyText(p.text) + (pkgFail.skipped > 0 ? '（这次还有 ' + pkgFail.skipped + ' 张没查）' : '') + '；卡片其余内容不受影响');
+        if (p.verify) notes.push(verifyText(p.text, p.until) + (pkgFail.skipped > 0 ? '（这次还有 ' + pkgFail.skipped + ' 张没查）' : '') + '；卡片其余内容不受影响');
         else {
           notes.push('反查出库单的接口现在不通（WMS 返回错误：' + p.text + '），先停查到 ' + fmtClock(Math.floor(p.until / 1000), data.tz).slice(0, 5) +
             '，这期间刷新不再查它；想马上重试，把上面「查应出库日期」或「查复核明细」的勾去掉再勾上，然后点刷新');
         }
+      }
+      // 公用账本不让接着查：别的看板 / 别的标签页被拦过大家一起停着，或者这一阵（三个看板加起来）查得够多了
+      if (stats.gateLeft > 0) {
+        const till = fmtClock(Math.floor(stats.gateUntil / 1000), data.tz).slice(0, 5);
+        notes.push(stats.gateWhy === 'hold' ?
+          '交易发货单这个接口之前被 WMS 要求过滑块验证，所有看板先停查到 ' + till + '，到点自动再试（还有 ' + stats.gateLeft + ' 张拣选单没查）；做完验证想马上查，把上面的勾去掉再勾上，再点刷新' :
+          '这一阵出库单查得够多了，还有 ' + stats.gateLeft + ' 张拣选单留到 ' + till + ' 以后再查（查太快 WMS 会要求滑块验证）；急着看哪一张，点它卡片上的「待查」');
       }
       if (stats.pkgLeft > 0) notes.push('还有 ' + stats.pkgLeft + ' 张拣选单的出库单没查（一次最多 ' + CONFIG.pkg.maxCalls + ' 个请求），下次刷新接着查');
       if (stats.pkgPartial > 0) notes.push('有 ' + stats.pkgPartial + ' 张拣选单的出库单没拉全，单数可能偏少');
@@ -1727,7 +1817,8 @@
 
   // 只查一张拣选单，不整个刷新：卡片上点「待查」（还没轮到 / 之前没查到）或「重查」（查过了想更新）都走这里。
   // 反查它名下的出库单（应出库日期 + 包裹清单）；它在复核中、又勾了「查复核明细」的话，再把它的复核任务查一遍。
-  // fresh = 重查：这一张已经记住的复核任务也丢掉重查。没查成时卡片上原来的数不动
+  // fresh = 重查：这一张已经记住的复核任务也丢掉重查。没查成时卡片上原来的数不动。
+  // 这是人点的：不看公用账本（gate）让不让查，照查，只是照样记一笔；查成了说明接口是通的，账本上停着的也跟着解除
   async function lookupOne(pickNo, fresh) {
     if (state.run || !state.data || !state.board) return; // 正在刷新时不插队
     const card = state.board.cards.find((c) => c.pickNo === pickNo);
@@ -1740,7 +1831,7 @@
     progress(run.step);
     try {
       const call = caller(run);
-      const res = await collectOrders((body) => call(CONFIG.pkg.apiPath, body, { 'agw-js-conv': 'str' }), pickNo);
+      const res = await collectOrders(pkgFetch(call, true), pickNo);
       const at = Date.now();
       const codes = cancelStatusCodes();
       state.due.set(pickNo, Object.assign(dueSummary(res.list, state.data.tz, codes), { at }));
@@ -1776,10 +1867,10 @@
       const cancelled = err && err.code === 'CANCELLED';
       if (err && err.code === 'API') {
         state.lastError = { at: Date.now(), step: run.step, path: err.path, code: err.apiCode, text: err.detail, raw: err.raw, picks: [pickNo] };
-        if (err.verify) state.pkgPause = { until: Infinity, text: err.detail, verify: true };
+        if (err.verify) state.pkgPause = { until: verifyUntil(), text: err.detail, verify: true };
         else state.pkgErr.set(pickNo, { at: Date.now(), text: err.detail });
       }
-      setStatus(cancelled ? 'idle' : 'err', err && err.verify ? verifyText(err.detail) + '。' :
+      setStatus(cancelled ? 'idle' : 'err', err && err.verify ? verifyText(err.detail, state.pkgPause.until) + '。' :
         errorText(err) + (cancelled ? '' : '\n出错的那一步：' + run.step + '。这张卡片上原来的数没动。'));
     } finally {
       saveStores();
@@ -1812,9 +1903,10 @@
   // 页面从后台回到前台：定时器可能被浏览器压慢过、电脑可能睡过一觉，重新对一下表，过了点的马上刷
   document.addEventListener('visibilitychange', () => { if (!document.hidden && !state.run) { scheduleAuto(); if (state.board && ov.classList.contains('on')) render(); } });
   qInput.addEventListener('input', () => { state.filter.q = qInput.value; render(); });
-  // 两个勾查的是同一个接口：重新勾任何一个，都把因为滑块验证 / 连着报错停下的解除，报过错的也重新查
-  revBox.addEventListener('change', () => { state.prefs.showRev = revBox.checked; state.pkgPause = null; state.pkgErr.clear(); savePrefs(); if (state.board) render(); });
-  dueBox.addEventListener('change', () => { state.prefs.showDue = dueBox.checked; state.pkgPause = null; state.pkgErr.clear(); savePrefs(); if (state.board) render(); });
+  // 两个勾查的是同一个接口：重新勾任何一个，都把因为滑块验证 / 连着报错停下的解除，报过错的也重新查。
+  // 公用账本上「被拦过大家一起停着」的也一起解除（gate.clear）：人做完滑块验证了，别的看板、别的标签页也不用再等
+  revBox.addEventListener('change', () => { state.prefs.showRev = revBox.checked; state.pkgPause = null; state.pkgErr.clear(); if (revBox.checked) gate.clear(); savePrefs(); if (state.board) render(); });
+  dueBox.addEventListener('change', () => { state.prefs.showDue = dueBox.checked; state.pkgPause = null; state.pkgErr.clear(); if (dueBox.checked) gate.clear(); savePrefs(); if (state.board) render(); });
   setRunning(false);
 
   // 不发请求，每分钟按当前时间重算一次「已经多久了」
@@ -1847,8 +1939,12 @@
       // 现在有没有哪一步被 WMS 要求滑块验证：拣选单 / 任务列表（整个刷新停了），或反查出库单那一项
       const p = state.pkgPause;
       const verify = state.autoHold ? ((watch.last && watch.last.verify && watch.last.text) || 'WMS 要求做滑块验证')
-        : (p && p.verify ? '反查出库单（应出库日期 / 复核明细）被 WMS 要求做滑块验证（' + p.text + '）' : '');
-      return { open: ov.classList.contains('on'), running: !!state.run, dataAt: state.data ? state.data.asOf * 1000 : 0, tz: state.data ? state.data.tz : '', wh: state.data ? state.data.warehouse || '' : '', verify, last: watch.last };
+        : (p && p.verify && Date.now() < p.until ? '反查出库单（应出库日期 / 复核明细）被 WMS 要求做滑块验证（' + p.text + '）' : '');
+      // 反查出库单查到哪儿了。left：看板上「复核中」的卡片里还没有包裹清单的张数（只有它们会影响复核的 UPH 异常；只是没查应出库日期的不算）；
+      // hold：公用账本上「被拦过大家一起停着」还没到点，就是到点的那个时间（毫秒），否则 0
+      const hold = gate.read().hold;
+      const lookup = { left: state.board ? state.board.cards.filter((c) => c.status === 'reviewing' && !state.pkg.has(c.pickNo)).length : 0, hold: hold > Date.now() ? hold : 0 };
+      return { open: ov.classList.contains('on'), running: !!state.run, dataAt: state.data ? state.data.asOf * 1000 : 0, tz: state.data ? state.data.tz : '', wh: state.data ? state.data.warehouse || '' : '', verify, last: watch.last, lookup };
     },
     // 和点「刷新」一样整个刷一遍；这里正在查的时候不插队
     refresh: async () => { if (state.run) return { busy: true }; await start(); return watch.last; },
